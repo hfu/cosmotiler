@@ -19,7 +19,7 @@ COSMOTILER="${COSMOTILER:-./target/release/cosmotiler}"
 THREADS="${THREADS:-8}"
 MEM_CAP="${MEM_CAP:-8G}"
 CPU_QUOTA="$((THREADS * 100))%"
-EARTH_DIR="${EARTH_DIR:-/sata_hdd_24tb/www/html/static/planetarble/earth/bmng_2km}"
+EARTH_DIR="${EARTH_DIR:-/sata_hdd_24tb/planetarble/configs/base/data/bmng/500m}"
 MOON_DIR="${MOON_DIR:-/sata_hdd_24tb/www/html/static/planetarble/moon/wac_hapke_3band}"
 MARS_FILE="${MARS_FILE:-/sata_hdd_24tb/www/html/static/planetarble/mars/hrsc_globalmosaic.rgb.tif}"
 
