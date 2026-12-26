@@ -11,9 +11,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use parquet::column::reader::ColumnReader;
+use parquet::data_type::ByteArray;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaData;
-use parquet::file::reader::{ChunkReader, FileReader, Length};
+use parquet::file::reader::{ChunkReader, FileReader, Length, RowGroupReader};
 use parquet::file::serialized_reader::SerializedFileReader;
 use parquet::file::statistics::Statistics;
 use parquet::record::Field;
@@ -31,6 +33,162 @@ const BBOX: &str = "bbox";
 /// What the folders of a release say, as columns.
 const THEME: &str = "theme";
 const TYPE: &str = "type";
+
+/// A flat Parquet leaf column (`max_rep_level == 0`) decoded in a single batch for a row group,
+/// avoiding `parquet::record::RowIter` per-row `Vec<(String, Field)>` allocations.
+pub enum FlatCol {
+    Missing,
+    Num { vals: Vec<f64>, valid: Vec<u8> },
+    Bool(Vec<u8>),
+    Bytes { vals: Vec<ByteArray>, idx: Vec<u32> },
+}
+
+impl FlatCol {
+    #[inline]
+    pub fn f64(&self, row: usize) -> Option<f64> {
+        match self {
+            FlatCol::Num { vals, valid } => {
+                if valid.is_empty() || valid[row] != 0 {
+                    Some(vals[row])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn bool(&self, row: usize) -> Option<bool> {
+        match self {
+            FlatCol::Bool(v) => match v[row] {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self, row: usize) -> Option<&[u8]> {
+        match self {
+            FlatCol::Bytes { vals, idx } => {
+                if idx.is_empty() {
+                    Some(vals[row].data())
+                } else {
+                    let i = idx[row];
+                    if i == u32::MAX { None } else { Some(vals[i as usize].data()) }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn str(&self, row: usize) -> Option<&str> {
+        self.bytes(row).and_then(|b| std::str::from_utf8(b).ok())
+    }
+}
+
+/// Decodes one flat (`max_rep_level == 0`) Parquet leaf column across all `num_rows` of `group`.
+/// Returns `Ok(None)` if the column has an unsupported physical type or repetition level.
+fn read_flat_col(group: &dyn RowGroupReader, col_idx: usize, num_rows: usize) -> Result<Option<FlatCol>> {
+    let col_descr = group.metadata().schema_descr().column(col_idx);
+    if col_descr.max_rep_level() != 0 {
+        return Ok(None);
+    }
+    let max_def = col_descr.max_def_level();
+    let reader = group.get_column_reader(col_idx)?;
+    macro_rules! read_num {
+        ($r:expr, $ty:ty, $conv:expr) => {{
+            let mut r = $r;
+            let mut raw: Vec<$ty> = Vec::with_capacity(num_rows);
+            let mut def: Vec<i16> = if max_def > 0 { Vec::with_capacity(num_rows) } else { Vec::new() };
+            let mut read = 0usize;
+            while read < num_rows {
+                let (recs, _, _) = r.read_records(num_rows - read, if max_def > 0 { Some(&mut def) } else { None }, None, &mut raw)?;
+                if recs == 0 {
+                    break;
+                }
+                read += recs;
+            }
+            if max_def == 0 {
+                let vals = raw.into_iter().map($conv).collect();
+                Ok(Some(FlatCol::Num { vals, valid: Vec::new() }))
+            } else {
+                let mut vals = vec![0.0f64; num_rows];
+                let mut valid = vec![0u8; num_rows];
+                let mut vi = 0usize;
+                for (row, &d) in def.iter().enumerate().take(num_rows) {
+                    if d == max_def {
+                        vals[row] = ($conv)(raw[vi]);
+                        valid[row] = 1;
+                        vi += 1;
+                    }
+                }
+                Ok(Some(FlatCol::Num { vals, valid }))
+            }
+        }};
+    }
+    match reader {
+        ColumnReader::Int32ColumnReader(r) => read_num!(r, i32, |v: i32| f64::from(v)),
+        ColumnReader::Int64ColumnReader(r) => read_num!(r, i64, |v: i64| v as f64),
+        ColumnReader::FloatColumnReader(r) => read_num!(r, f32, |v: f32| f64::from(v)),
+        ColumnReader::DoubleColumnReader(r) => read_num!(r, f64, |v: f64| v),
+        ColumnReader::BoolColumnReader(mut r) => {
+            let mut raw: Vec<bool> = Vec::with_capacity(num_rows);
+            let mut def: Vec<i16> = if max_def > 0 { Vec::with_capacity(num_rows) } else { Vec::new() };
+            let mut read = 0usize;
+            while read < num_rows {
+                let (recs, _, _) = r.read_records(num_rows - read, if max_def > 0 { Some(&mut def) } else { None }, None, &mut raw)?;
+                if recs == 0 {
+                    break;
+                }
+                read += recs;
+            }
+            if max_def == 0 {
+                Ok(Some(FlatCol::Bool(raw.into_iter().map(u8::from).collect())))
+            } else {
+                let mut out = vec![2u8; num_rows];
+                let mut vi = 0usize;
+                for (row, &d) in def.iter().enumerate().take(num_rows) {
+                    if d == max_def {
+                        out[row] = u8::from(raw[vi]);
+                        vi += 1;
+                    }
+                }
+                Ok(Some(FlatCol::Bool(out)))
+            }
+        }
+        ColumnReader::ByteArrayColumnReader(mut r) => {
+            let mut vals: Vec<ByteArray> = Vec::with_capacity(num_rows);
+            let mut def: Vec<i16> = if max_def > 0 { Vec::with_capacity(num_rows) } else { Vec::new() };
+            let mut read = 0usize;
+            while read < num_rows {
+                let (recs, _, _) = r.read_records(num_rows - read, if max_def > 0 { Some(&mut def) } else { None }, None, &mut vals)?;
+                if recs == 0 {
+                    break;
+                }
+                read += recs;
+            }
+            if max_def == 0 {
+                Ok(Some(FlatCol::Bytes { vals, idx: Vec::new() }))
+            } else {
+                let mut idx = vec![u32::MAX; num_rows];
+                let mut vi = 0u32;
+                for (row, &d) in def.iter().enumerate().take(num_rows) {
+                    if d == max_def {
+                        idx[row] = vi;
+                        vi += 1;
+                    }
+                }
+                Ok(Some(FlatCol::Bytes { vals, idx }))
+            }
+        }
+        _ => Ok(None),
+    }
+}
 
 /// One row: what a schema makes features of.
 pub struct Record<'a> {
@@ -345,16 +503,34 @@ struct EncodedBlock {
     across_faces: u64,
 }
 
-fn encode_block(o: BlockOut) -> EncodedBlock {
-    let mut prop_bytes = Vec::with_capacity(o.props.len() * 32);
+fn encode_block(mut o: BlockOut) -> EncodedBlock {
+    // Coalesce adjacent identical Props within the block (e.g. millions of heightless buildings
+    // sharing `kind="building", sort_rank=400`) before serializing and hashing.
+    let mut prop_bytes = Vec::with_capacity(o.props.len().min(64) * 32);
     let mut prop_ends = Vec::with_capacity(o.props.len());
     let mut prop_hashes = Vec::with_capacity(o.props.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(o.props.len());
+    let mut prev: Option<(&Props, u32)> = None;
     for p in &o.props {
+        if let Some((last_p, last_id)) = prev
+            && last_p == p
+        {
+            remap.push(last_id);
+            continue;
+        }
         let start = prop_bytes.len();
         crate::vector::props::encode(p, &mut prop_bytes);
         let h = crate::vector::props::hash_encoded(&prop_bytes[start..]);
+        let id = prop_ends.len() as u32;
         prop_ends.push(prop_bytes.len() as u32);
         prop_hashes.push(h);
+        remap.push(id);
+        prev = Some((p, id));
+    }
+    if prop_ends.len() < o.props.len() {
+        for (_, f) in &mut o.pieces {
+            f.props = remap[f.props as usize];
+        }
     }
     EncodedBlock { pieces: o.pieces, prop_bytes, prop_ends, prop_hashes, across_faces: o.across_faces }
 }
@@ -561,9 +737,124 @@ pub(crate) fn group_meets(g: &RowGroupMetaData, b: Rect) -> bool {
         || bound("ymax", false).is_some_and(|v| v < b.y0))
 }
 
+/// Fast columnar path for flat Overture types (`Schema::overture_flat_specs`).
+/// Returns `Ok(None)` to fall back to `RowIter` if any required leaf column has an unsupported type.
+fn read_group_flat(
+    schema: &dyn Schema,
+    group: &dyn RowGroupReader,
+    kind: &str,
+    specs: &[&[&str]],
+    within: Option<Rect>,
+) -> Result<Option<(Vec<Feature>, u64)>> {
+    let num_rows = group.metadata().num_rows().max(0) as usize;
+    if num_rows == 0 {
+        return Ok(Some((vec![], 0)));
+    }
+    let descr = group.metadata().schema_descr();
+    let find_leaf = |path: &[&str]| -> Option<usize> {
+        (0..descr.num_columns()).find(|&ci| {
+            let col = descr.column(ci);
+            let parts = col.path().parts();
+            parts.len() == path.len() && parts.iter().zip(path).all(|(a, b)| a == b)
+        })
+    };
+    let Some(geom_ci) = find_leaf(&[GEOMETRY]) else { return Ok(None) };
+    if descr.column(geom_ci).max_rep_level() != 0 {
+        return Ok(None);
+    }
+
+    // Read bbox columns first when filtering by `within`: if no row meets the box, skip decoding
+    // geometry and all attribute columns completely.
+    let mut keep_mask: Vec<u8> = Vec::new();
+    let mut kept_rows = num_rows;
+    if let Some(b) = within {
+        let bbox_cis = [
+            find_leaf(&[BBOX, "xmin"]),
+            find_leaf(&[BBOX, "ymin"]),
+            find_leaf(&[BBOX, "xmax"]),
+            find_leaf(&[BBOX, "ymax"]),
+        ];
+        if let [Some(c0), Some(c1), Some(c2), Some(c3)] = bbox_cis {
+            let (Some(x0c), Some(y0c), Some(x1c), Some(y1c)) = (
+                read_flat_col(group, c0, num_rows)?,
+                read_flat_col(group, c1, num_rows)?,
+                read_flat_col(group, c2, num_rows)?,
+                read_flat_col(group, c3, num_rows)?,
+            ) else {
+                return Ok(None);
+            };
+            keep_mask = vec![0u8; num_rows];
+            kept_rows = 0;
+            for r in 0..num_rows {
+                let outside = matches!((x0c.f64(r), y0c.f64(r), x1c.f64(r), y1c.f64(r)), (Some(x0), Some(y0), Some(x1), Some(y1)) if x0 > b.x1 || x1 < b.x0 || y0 > b.y1 || y1 < b.y0);
+                if !outside {
+                    keep_mask[r] = 1;
+                    kept_rows += 1;
+                }
+            }
+            if kept_rows == 0 {
+                return Ok(Some((vec![], 0)));
+            }
+        }
+    }
+
+    let Some(geom_col) = read_flat_col(group, geom_ci, num_rows)? else { return Ok(None) };
+    let mut cols: Vec<FlatCol> = Vec::with_capacity(specs.len());
+    for &path in specs {
+        match find_leaf(path) {
+            Some(ci) => {
+                let Some(c) = read_flat_col(group, ci, num_rows)? else { return Ok(None) };
+                cols.push(c);
+            }
+            None => cols.push(FlatCol::Missing),
+        }
+    }
+
+    let mut out = Vec::with_capacity(kept_rows);
+    let mut rows = 0u64;
+    for r in 0..num_rows {
+        if !keep_mask.is_empty() && keep_mask[r] == 0 {
+            continue;
+        }
+        rows += 1;
+        let Some(wkb) = geom_col.bytes(r) else { continue };
+        let geoms = crate::vector::sources::gpkg::wkb(wkb)?;
+        let draw = match geoms.first() {
+            None => continue,
+            Some(Geom::Point(_)) => Draw::Point,
+            Some(Geom::Line(_)) => Draw::Line,
+            Some(Geom::Area(_)) => Draw::Polygon,
+        };
+        let made = schema.overture_flat(kind, draw, &cols, r);
+        if made.len() == 1 && geoms.len() == 1 && made[0].1.is_none() {
+            let class = made.into_iter().next().unwrap().0;
+            let geom = geoms.into_iter().next().unwrap();
+            out.push(Feature { class, geom });
+        } else {
+            for (class, part) in made {
+                out.extend(geoms.iter().filter_map(|g| {
+                    let geom = match (part, g) {
+                        (Some([a, b]), Geom::Line(l)) => Geom::Line(part_of_line(l, a, b)?),
+                        _ => g.clone(),
+                    };
+                    Some(Feature { class: class.clone(), geom })
+                }));
+            }
+        }
+    }
+    Ok(Some((out, rows)))
+}
+
 /// The features the schema makes of a row group's rows, and the number of rows.
 fn read_group(schema: &dyn Schema, file: &SerializedFileReader<PreadFile>, s: &Source, g: usize, within: Option<Rect>) -> Result<(Vec<Feature>, u64)> {
     let group = file.get_row_group(g)?;
+    if let Some(kind) = s.kind.as_deref()
+        && !schema.overture_needs_size()
+        && let Some(specs) = schema.overture_flat_specs(kind)
+        && let Some(res) = read_group_flat(schema, group.as_ref(), kind, specs, within)?
+    {
+        return Ok(res);
+    }
     let root = file.metadata().file_metadata().schema();
     let proj_cols = s.kind.as_deref().and_then(|k| schema.overture_columns(k));
     let needs_size = schema.overture_needs_size();

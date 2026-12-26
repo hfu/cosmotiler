@@ -213,7 +213,9 @@ impl Spill {
             let path = dir.join(format!("{}-{}-{}.bin", b.0, b.1, b.2));
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
             f.write_all(&buf)?;
-            advise_evict_written(&f);
+            if buf.len() >= (1 << 20) {
+                advise_evict_written(&f);
+            }
             Ok(())
         })?;
         self.buffered = 0;

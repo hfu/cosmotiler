@@ -374,6 +374,18 @@ impl Schema for Protomaps {
     fn overture_needs_size(&self) -> bool {
         false
     }
+    fn overture_flat_specs(&self, kind: &str) -> Option<&'static [&'static [&'static str]]> {
+        overture::flat_specs(kind)
+    }
+    fn overture_flat(
+        &self,
+        kind: &str,
+        draw: crate::vector::schema::Draw,
+        cols: &[crate::vector::sources::overture::FlatCol],
+        row: usize,
+    ) -> Vec<crate::vector::sources::overture::Part> {
+        overture::make_flat(kind, draw, cols, row, &self.cx())
+    }
     fn overture(&self, r: &crate::vector::sources::overture::Record<'_>) -> Vec<crate::vector::sources::overture::Part> {
         overture::make(r, &self.cx())
     }

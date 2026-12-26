@@ -48,30 +48,66 @@ fn clip(geom: &FaceGeom, r: &Rect, tile: f64) -> Option<FaceGeom> {
     }
 }
 
+/// Precomputed per-zoom tile bounding boxes for [`for_tiles`], avoiding repeated Web Mercator
+/// transcendental projections on every feature.
+pub struct TileBounds {
+    rects: [Rect; 24],
+}
+
+impl TileBounds {
+    pub fn new(bounds: [f64; 4], min: u8, max: u8) -> Self {
+        let mut rects = [Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }; 24];
+        for z in min..=max.min(23) {
+            rects[z as usize] = tiles(z, bounds);
+        }
+        Self { rects }
+    }
+
+    /// Returns `true` if `f` lies completely inside the box at every zoom in `lo..=hi` (so it
+    /// can be kept as-is without cloning or clipping).
+    #[inline]
+    pub fn contains_whole(&self, f: &FaceFeature, min: u8, max: u8) -> bool {
+        let (lo, hi) = (f.min.max(min), f.max.min(max));
+        if lo > hi {
+            return true;
+        }
+        let Some(b) = bbox(&f.geom) else { return false };
+        // The padded tile rect shrinks monotonically with zoom, so containment at `hi` implies
+        // containment at every zoom `z <= hi`.
+        let r = self.rects[hi as usize];
+        b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1
+    }
+
+    pub fn for_tiles(&self, f: &FaceFeature, min: u8, max: u8) -> Vec<FaceFeature> {
+        let (lo, hi) = (f.min.max(min), f.max.min(max));
+        let Some(b) = bbox(&f.geom) else { return vec![] };
+        let mut out = vec![];
+        let mut whole: Option<u8> = None;
+        for z in lo..=hi {
+            let r = self.rects[z as usize];
+            if b.x0 > r.x1 || b.x1 < r.x0 || b.y0 > r.y1 || b.y1 < r.y0 {
+                break;
+            }
+            if b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1 {
+                whole = Some(z);
+                continue;
+            }
+            // Nothing of it near the tiles of one zoom: nor near those of the next.
+            let Some(geom) = clip(&f.geom, &r, 1.0 / (1u64 << z) as f64) else { break };
+            out.push(FaceFeature { min: z, max: z, geom, ..*f });
+        }
+        if let Some(z) = whole {
+            out.insert(0, FaceFeature { min: lo, max: z, ..f.clone() });
+        }
+        out
+    }
+}
+
 /// The feature as what is to be cut for the tiles of the box from zoom `min` to `max`: itself for
 /// the zooms where it is not larger than they are, then for each zoom what of it is near them.
 pub fn for_tiles(f: &FaceFeature, bounds: [f64; 4], min: u8, max: u8) -> Vec<FaceFeature> {
-    let (lo, hi) = (f.min.max(min), f.max.min(max));
-    let Some(b) = bbox(&f.geom) else { return vec![] };
-    let mut out = vec![];
-    let mut whole: Option<u8> = None;
-    for z in lo..=hi {
-        let r = tiles(z, bounds);
-        if b.x0 > r.x1 || b.x1 < r.x0 || b.y0 > r.y1 || b.y1 < r.y0 {
-            break;
-        }
-        if b.x0 >= r.x0 && b.x1 <= r.x1 && b.y0 >= r.y0 && b.y1 <= r.y1 {
-            whole = Some(z);
-            continue;
-        }
-        // Nothing of it near the tiles of one zoom: nor near those of the next.
-        let Some(geom) = clip(&f.geom, &r, 1.0 / (1u64 << z) as f64) else { break };
-        out.push(FaceFeature { min: z, max: z, geom, ..*f });
-    }
-    if let Some(z) = whole {
-        out.insert(0, FaceFeature { min: lo, max: z, ..f.clone() });
-    }
-    out
+    let tb = TileBounds::new(bounds, f.min.max(min), f.max.min(max));
+    tb.for_tiles(f, min, max)
 }
 
 #[cfg(test)]

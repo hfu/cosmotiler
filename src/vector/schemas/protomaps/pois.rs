@@ -332,8 +332,22 @@ fn qranked(kind: &str, wikidata: Option<&str>, cx: &Ctx<'_>) -> Option<i64> {
 /// has it: all of these count as unnamed for their zoom.
 pub fn overture(r: &Record<'_>, name: Option<&str>, cx: &Ctx<'_>) -> Option<Part> {
     let category = r.str("basic_category")?;
+    let primary_cat = r.get("categories").and_then(|c| child(c, "primary")).and_then(as_str);
+    let confidence = r.get("confidence").and_then(as_f64).unwrap_or(0.0);
+    overture_fields(category, primary_cat, confidence, r.str("wikidata"), name, cx)
+}
+
+/// Columnar fast path for [`overture`].
+pub fn overture_fields(
+    category: &str,
+    primary_cat: Option<&str>,
+    confidence: f64,
+    wikidata: Option<&str>,
+    name: Option<&str>,
+    cx: &Ctx<'_>,
+) -> Option<Part> {
     let kind = match category {
-        "accommodation" if r.get("categories").and_then(|c| child(c, "primary")).and_then(as_str) == Some("hostel") => "hostel",
+        "accommodation" if primary_cat == Some("hostel") => "hostel",
         "airport" => "aerodrome",
         "college_university" => "college",
         "grocery_store" => "supermarket",
@@ -341,11 +355,10 @@ pub fn overture(r: &Record<'_>, name: Option<&str>, cx: &Ctx<'_>) -> Option<Part
         "place_of_learning" | "middle_school" => "school",
         other => other,
     };
-    let confidence = r.get("confidence").and_then(as_f64).unwrap_or(0.0);
     if confidence < 0.65 {
         return None;
     }
-    let min = qranked(kind, r.str("wikidata"), cx).unwrap_or_else(|| point_zoom(kind, &[]));
+    let min = qranked(kind, wikidata, cx).unwrap_or_else(|| point_zoom(kind, &[]));
     let mut p = Props::new().with("kind", kind).with("min_zoom", min + 1);
     if let Some(n) = name {
         p.set("name", n, 0);

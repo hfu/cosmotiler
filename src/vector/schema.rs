@@ -302,6 +302,24 @@ pub trait Schema: Sync {
     fn overture_needs_size(&self) -> bool {
         true
     }
+    /// Flat Parquet leaf column paths (each path is e.g. `&["height"]` or `&["names", "primary"]`)
+    /// for types that can be read directly via columnar batch decoding instead of `RowIter`.
+    fn overture_flat_specs(&self, kind: &str) -> Option<&'static [&'static [&'static str]]> {
+        let _ = kind;
+        None
+    }
+    /// Fast columnar counterpart to [`Schema::overture`] for types returning `Some` from
+    /// [`Schema::overture_flat_specs`]. `cols` aligns 1-to-1 with the returned spec slice.
+    fn overture_flat(
+        &self,
+        kind: &str,
+        draw: Draw,
+        cols: &[crate::vector::sources::overture::FlatCol],
+        row: usize,
+    ) -> Vec<crate::vector::sources::overture::Part> {
+        let _ = (kind, draw, cols, row);
+        vec![]
+    }
     /// What a row of Overture Maps gives; its features are drawn as its geometry is, or as a part
     /// of its line.
     fn overture(&self, record: &crate::vector::sources::overture::Record<'_>) -> Vec<crate::vector::sources::overture::Part> {

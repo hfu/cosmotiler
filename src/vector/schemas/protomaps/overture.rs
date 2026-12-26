@@ -19,7 +19,7 @@ use parquet::record::Field;
 use super::{ANY_SIZE, ONE_PX, TWO_PX, buildings, class, places, pois};
 use crate::vector::props::Props;
 use crate::vector::schema::Draw;
-use crate::vector::sources::overture::{Part, Record, as_f64, as_str, child, items};
+use crate::vector::sources::overture::{FlatCol, Part, Record, as_f64, as_str, child, items};
 
 /// The types the layers read.
 pub const TYPES: [&str; 11] = ["building", "building_part", "land", "land_use", "land_cover", "water", "infrastructure", "segment", "place", "division", "division_boundary"];
@@ -39,6 +39,120 @@ pub fn columns(kind: &str) -> Option<&'static [&'static str]> {
         "division_boundary" => &["class", "subtype", "is_disputed"],
         _ => &[],
     })
+}
+
+/// Flat Parquet leaf column specs for types that can bypass `RowIter` completely.
+pub fn flat_specs(kind: &str) -> Option<&'static [&'static [&'static str]]> {
+    Some(match kind {
+        "building" => &[&["level"], &["height"], &["num_floors"]],
+        "building_part" => &[&["level"], &["height"], &["num_floors"], &["min_height"]],
+        "land" => &[&["subtype"], &["class"]],
+        "land_use" | "land_cover" => &[&["subtype"]],
+        "water" => &[&["subtype"], &["names", "primary"]],
+        "infrastructure" => &[&["subtype"], &["class"], &["names", "primary"]],
+        "place" => &[&["basic_category"], &["categories", "primary"], &["confidence"], &["wikidata"], &["names", "primary"]],
+        "division_boundary" => &[&["class"], &["subtype"], &["is_disputed"]],
+        _ => return None,
+    })
+}
+
+/// Columnar fast path for [`make`], matching its output byte-for-byte.
+pub fn make_flat(kind: &str, draw: Draw, cols: &[FlatCol], row: usize, cx: &super::Ctx<'_>) -> Vec<Part> {
+    match kind {
+        "building" | "building_part" if draw == Draw::Polygon => {
+            let tenth = |h: f64| (h * 10.0).round() / 10.0;
+            let part = kind == "building_part";
+            let mut p = Props::new().with("kind", kind).with("sort_rank", 400i64);
+            if let Some(l) = cols[0].f64(row) {
+                p.set("layer", l as i64, 13);
+            }
+            if let Some(h) = cols[1].f64(row).or_else(|| cols[2].f64(row).map(buildings::height_of_levels)) {
+                p.set("height", tenth(h), 0);
+            }
+            if part && let Some(h) = cols[3].f64(row) {
+                p.set("min_height", tenth(h), 0);
+            }
+            vec![(class("buildings", p, if part { 14 } else { 11 }, 15, &ONE_PX), None)]
+        }
+        "land" if draw == Draw::Polygon => {
+            let mut out = vec![];
+            if cols[0].str(row) == Some("land") {
+                out.push((class("earth", Props::new().with("kind", "earth"), 6, 15, &ONE_PX), None));
+            }
+            let k = match cols[1].str(row) {
+                Some("wood" | "forest") => "wood",
+                Some("grassland" | "grass" | "meadow" | "fell") => "grassland",
+                Some("scrub" | "heath" | "shrub" | "shrubbery") => "scrub",
+                Some("wetland") => "wetland",
+                Some("bare_rock" | "scree" | "stone" | "rock" | "shingle") => "bare_rock",
+                Some("beach") => "beach",
+                Some("sand") => "sand",
+                _ => return out,
+            };
+            out.push((class("landuse", Props::new().with("kind", k).with("sort_rank", 189i64), 7, 15, &TWO_PX), None));
+            out
+        }
+        "land_use" if draw == Draw::Polygon => {
+            let Some(k) = cols[0].str(row) else { return vec![] };
+            let p = Props::new().with("kind", k).with("sort_rank", 189i64);
+            vec![(class("landuse", p, 8, 15, &TWO_PX), None)]
+        }
+        "land_cover" if draw == Draw::Polygon => {
+            let k = match cols[0].str(row) {
+                None => return vec![],
+                Some("grass") => "grassland",
+                Some("urban") => "urban_area",
+                Some("crop") => "farmland",
+                Some("snow") => "glacier",
+                Some("shrub") => "scrub",
+                Some("forest" | "mangrove" | "moss" | "wetland") => "forest",
+                Some(other) => other,
+            };
+            vec![(class("landcover", Props::new().with("kind", k), 0, 7, &ONE_PX), None)]
+        }
+        "water" if draw == Draw::Polygon => {
+            let mut p = Props::new().with("kind", cols[0].str(row).unwrap_or("water")).with("sort_rank", 200i64);
+            if let Some(n) = cols[1].str(row) {
+                p.set("name", n, 0);
+            }
+            vec![(class("water", p, 6, 15, &ONE_PX), None)]
+        }
+        "infrastructure" if draw == Draw::Line && cols[0].str(row) == Some("airport") => {
+            let (detail, min) = match cols[1].str(row) {
+                Some("runway") => ("runway", 9),
+                Some("taxiway" | "taxilane") => ("taxiway", 10),
+                _ => return vec![],
+            };
+            vec![(class("roads", road("aeroway", Some(detail), cols[2].str(row), 12, min), min as u8, 15, &ANY_SIZE), None)]
+        }
+        "place" if draw == Draw::Point => {
+            let Some(category) = cols[0].str(row) else { return vec![] };
+            let primary_cat = cols[1].str(row);
+            let confidence = cols[2].f64(row).unwrap_or(0.0);
+            let wikidata = cols[3].str(row);
+            let name = cols[4].str(row);
+            pois::overture_fields(category, primary_cat, confidence, wikidata, name, cx).into_iter().collect()
+        }
+        "division_boundary" if draw == Draw::Line => {
+            if cols[0].str(row) == Some("maritime") {
+                return vec![];
+            }
+            let Some(sub) = cols[1].str(row) else { return vec![] };
+            let (level, min) = match sub {
+                "country" => (2, 6),
+                "region" => (4, 6),
+                "county" => (6, 8),
+                _ => return vec![],
+            };
+            let disputed = cols[2].bool(row) == Some(true);
+            let mut p = Props::new().with("kind", sub).with("kind_detail", level as i64).with("sort_rank", 289 - i64::from(disputed));
+            if disputed {
+                p.set("disputed", true, 0);
+            }
+            vec![(class("boundaries", p, min, 15, &ANY_SIZE), None)]
+        }
+        _ => vec![],
+    }
 }
 
 /// The name an object has, whatever its language.

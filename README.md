@@ -94,12 +94,12 @@ Overture Maps 2026-12-16.0 in place of OpenStreetMap: the same 43 GeoParquet fil
 
 | Dataset | Cosmotiler | Planetiler | Speedup | Output |
 |---|---|---|---|---|
-| **Japan and Korea** (box 122.9,24.0,146.0,45.6) | **8 min 19 s** | 29 min 25 s | **3.54x faster** | 3.47 GB / 4.39 GB |
+| **Japan and Korea** (box 122.9,24.0,146.0,45.6) | **5 min 50 s** | 29 min 25 s | **5.04x faster** | 3.47 GB / 4.39 GB |
 
 <details>
 <summary>Detailed comparison (CPU time, tile counts & contents)</summary>
 
-- CPU time: 26 min 22 s vs 1 h 48 min 59 s (**4.13x less CPU**). Tiles: 6,803,487 in both. Cosmotiler at `0791c05`: 3.92 GiB peak RSS, 12 GB spilled.
+- CPU time: 17 min 55 s vs 1 h 48 min 59 s (**6.08x less CPU**). Tiles: 6,803,487 in both. Cosmotiler: 3.78 GiB peak RSS, 12 GB spilled (reading the 14 GB GeoParquet input from an HDD with `--cache` on an NVMe SSD).
 - Zoom 15, parts inside the tiles: buildings 72,655,400 / 72,656,157, roads 13,149,205 / 13,150,010, land use 5,240,180 / 5,240,861, water 5,536,115 / 5,536,217.
 - POIs: the same number at every zoom, with the same count of every kind and name (3,759,202 at zoom 15).
 - From zoom 10, road lengths are within 0.7% and the areas of land, water, and land use within 0.1%. Buildings cover 1-2% less at zooms 11-14.

@@ -338,10 +338,65 @@ struct OffsetEdge {
     b_top: IntPoint<i32>,
 }
 
+/// Returns `true` if a closed integer ring has positive area and no two non-adjacent edges
+/// intersect (strictly or touching), guaranteeing it is a simple CCW polygon that needs no
+/// self-intersection cleaning via `contour_overlay`.
+fn is_simple_ccw_ring(ring: &[IntPoint<i32>]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut twice_area: i64 = 0;
+    let mut prev = ring[n - 1];
+    for &cur in ring {
+        twice_area += prev.x as i64 * cur.y as i64 - cur.x as i64 * prev.y as i64;
+        prev = cur;
+    }
+    if twice_area <= 0 {
+        return false;
+    }
+    let orient = |a: IntPoint<i32>, b: IntPoint<i32>, c: IntPoint<i32>| -> i64 {
+        (b.x as i64 - a.x as i64) * (c.y as i64 - a.y as i64) - (b.y as i64 - a.y as i64) * (c.x as i64 - a.x as i64)
+    };
+    let on_seg = |a: IntPoint<i32>, b: IntPoint<i32>, p: IntPoint<i32>| -> bool {
+        p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+    };
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let ax0 = a.x.min(b.x);
+        let ax1 = a.x.max(b.x);
+        let ay0 = a.y.min(b.y);
+        let ay1 = a.y.max(b.y);
+        let j_end = if i == 0 { n - 1 } else { n };
+        for j in (i + 2)..j_end {
+            let c = ring[j];
+            let d = ring[(j + 1) % n];
+            if c.x.max(d.x) < ax0 || c.x.min(d.x) > ax1 || c.y.max(d.y) < ay0 || c.y.min(d.y) > ay1 {
+                continue;
+            }
+            let d1 = orient(c, d, a);
+            let d2 = orient(c, d, b);
+            let d3 = orient(a, b, c);
+            let d4 = orient(a, b, d);
+            if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+                return false;
+            }
+            if (d1 == 0 && on_seg(c, d, a))
+                || (d2 == 0 && on_seg(c, d, b))
+                || (d3 == 0 && on_seg(a, b, c))
+                || (d4 == 0 && on_seg(a, b, d))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Build an offset closed contour (suitable for `Overlay::add_contour(..., Subject)` with
 /// `FillRule::Positive`) for a CCW outer ring with signed `offset` (positive expands, negative
-/// shrinks). Also returns whether all corners were convex outer corners (meaning for `offset > 0`
-/// the resulting ring is guaranteed simple and non-self-intersecting).
+/// shrinks). Returns `true` when the resulting ring is guaranteed simple and non-self-intersecting.
 fn build_offset_ring(ring: &[IntPoint<i32>], offset: i32, edges: &mut Vec<OffsetEdge>, out: &mut Vec<IntPoint<i32>>) -> bool {
     edges.clear();
     out.clear();
@@ -379,6 +434,7 @@ fn build_offset_ring(ring: &[IntPoint<i32>], offset: i32, edges: &mut Vec<Offset
         return false;
     }
     let mut all_outer = true;
+    let mut has_loop = false;
     let mut push = |p: IntPoint<i32>| {
         if out.last() != Some(&p) {
             out.push(p);
@@ -417,6 +473,7 @@ fn build_offset_ring(ring: &[IntPoint<i32>], offset: i32, edges: &mut Vec<Offset
                 let my = prev.b.y.saturating_add(((-prev.ux - next.ux) * (d / denom)).round() as i32);
                 push(IntPoint::new(mx, my));
             } else {
+                has_loop = true;
                 push(prev.b_top);
                 push(prev.b);
                 push(next.a_top);
@@ -426,7 +483,10 @@ fn build_offset_ring(ring: &[IntPoint<i32>], offset: i32, edges: &mut Vec<Offset
     if out.len() > 1 && out.first() == out.last() {
         out.pop();
     }
-    all_outer && out.len() >= 3
+    if out.len() < 3 {
+        return false;
+    }
+    all_outer || (!has_loop && out.len() <= 12 && is_simple_ccw_ring(out))
 }
 
 struct IntScratch {
@@ -818,7 +878,7 @@ pub fn merge_nearby(mut polys: Vec<Poly>, min_area: f64, min_hole_area: f64, min
 /// feature on its own (the tiler has already brought the polygons of one set of properties
 /// together); a feature left with none goes.
 pub fn merge_layer(
-    features: Vec<crate::vector::tiler::TileFeature>,
+    mut features: Vec<crate::vector::tiler::TileFeature>,
     layer: u8,
     which: impl Fn(&crate::vector::tiler::TileFeature) -> bool,
     min_area: f64,
@@ -827,21 +887,18 @@ pub fn merge_layer(
     buffer: f64,
 ) -> Vec<crate::vector::tiler::TileFeature> {
     use crate::vector::tiler::TileGeom;
-    let mut out = Vec::with_capacity(features.len());
-    for mut f in features {
-        if f.layer == layer
-            && which(&f)
-            && let TileGeom::Polygons(ps) = f.geom
-        {
+    features.retain_mut(|f| {
+        if f.layer == layer && matches!(f.geom, TileGeom::Polygons(_)) && which(f) {
+            let TileGeom::Polygons(ps) = std::mem::replace(&mut f.geom, TileGeom::Point([0, 0])) else { unreachable!() };
             let ps = merge_nearby(ps, min_area, min_hole_area, min_dist, buffer);
             if ps.is_empty() {
-                continue;
+                return false;
             }
             f.geom = TileGeom::Polygons(ps);
         }
-        out.push(f);
-    }
-    out
+        true
+    });
+    features
 }
 
 #[cfg(test)]

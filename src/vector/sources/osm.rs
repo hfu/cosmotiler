@@ -691,6 +691,7 @@ pub(crate) fn cut_features_within(schema: &dyn Schema, proj: &dyn crate::core::p
     let mut ffs = Vec::with_capacity(2);
     let mut simp_buf = Vec::with_capacity(64);
     let buffers = proj.buffers_tiles();
+    let tile_bounds = within.map(|b| crate::vector::within::TileBounds::new(b, min, max));
     for f in features {
         let id = match seen.get(&f.class.props) {
             Some(&id) => id,
@@ -702,8 +703,10 @@ pub(crate) fn cut_features_within(schema: &dyn Schema, proj: &dyn crate::core::p
             }
         };
         o.across_faces += crate::tiler::project_one_into(proj, f, id, &mut ffs);
-        if let Some(b) = within {
-            ffs = ffs.iter().flat_map(|ff| crate::vector::within::for_tiles(ff, b, min, max)).collect();
+        if let Some(tb) = &tile_bounds
+            && !ffs.iter().all(|ff| tb.contains_whole(ff, min, max))
+        {
+            ffs = ffs.iter().flat_map(|ff| tb.for_tiles(ff, min, max)).collect();
         }
         // Where the schema tells polygons of few points apart: the properties their pieces carry.
         let few = match f.geom {
