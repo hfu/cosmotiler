@@ -78,3 +78,35 @@ fn gray_with_opacity() {
         [g, g, g, a]
     });
 }
+
+/// Whether Float32 values go to 1 or to 255 is told by the largest of the whole image, though it
+/// be in one chunk only.
+#[test]
+fn float_bands_are_scaled_by_the_whole_image() {
+    use tiff::encoder::{TiffEncoder, colortype::Gray32Float};
+    use tiff::tags::Tag;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dark.tif");
+    // Two bands, brightness and opacity, in 64 strips; only the 6th is bright.
+    let mut enc = TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+    let mut img = enc.new_image::<Gray32Float>(4, 64).unwrap();
+    img.rows_per_strip(1).unwrap();
+    img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap();
+    img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0; 6][..]).unwrap();
+    let v: Vec<f32> = (0..64).flat_map(|y| [if y == 5 { 200.0 } else { 1.0 }; 4]).collect();
+    img.write_data(&v).unwrap();
+    // Say that it is 2 pixels wide with 2 bands.
+    let mut b = std::fs::read(&path).unwrap();
+    let u = |b: &[u8], at: usize, n: usize| b[at..at + n].iter().rev().fold(0usize, |v, &x| v << 8 | usize::from(x));
+    let ifd = u(&b, 4, 4);
+    for e in (0..u(&b, ifd, 2)).map(|k| ifd + 2 + k * 12) {
+        if matches!(u(&b, e, 2), 256 | 277) {
+            b[e + 8] = 2;
+        }
+    }
+    std::fs::write(&path, b).unwrap();
+    let g = read_imagery_geotiff(&path).unwrap();
+    assert_eq!(g.width, 2);
+    assert_eq!(&g.data[..4], &[1, 1, 1, 255], "0-255 values taken for 0-1");
+    assert_eq!(g.data[5 * 8], 200);
+}

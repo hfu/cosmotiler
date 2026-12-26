@@ -515,7 +515,7 @@ pub fn read_imagery_geotiff_for_zoom_on(
     let (ifd, w, h, transform) = select_overview_ifd(&mut dec, base_w as usize, base_h as usize, base_tf, crs, target)?;
     if !tiff.bands(ifd, &mut dec)?.is_plain() || tiff.mask_of(ifd, w, h)?.is_some() {
         drop(dec);
-        let src = TiledGeoTiff::open_for_zoom_on(path, fallback_body, 0, target)?;
+        let src = TiledGeoTiff::open_with(path, fallback_body, 0, target, true)?;
         return Ok(RgbaGrid::new_with_crs(w, h, transform, crs, src.read_all()?));
     }
     let color = dec.colortype()?;
@@ -621,6 +621,11 @@ impl TiledGeoTiff {
         cache_bytes: usize,
         target: Option<OverviewTarget>,
     ) -> Result<Self> {
+        Self::open_with(path, fallback_body, cache_bytes, target, false)
+    }
+
+    /// `whole_scale` looks at every chunk of Float32 imagery for its largest value, not at a few.
+    fn open_with(path: &Path, fallback_body: &dyn ReferenceBody, cache_bytes: usize, target: Option<OverviewTarget>, whole_scale: bool) -> Result<Self> {
         let tiff = Tiff::open(path)?;
         let mut dec = tiff.decoder(0)?;
         let (base_w, base_h) = dec.dimensions()?;
@@ -649,7 +654,7 @@ impl TiledGeoTiff {
         let mut f32_scale = None;
         if is_float {
             let total_chunks = (chunks_x * chunks_y * bands.planes()) as u32;
-            let sample_step = (total_chunks / 8).max(1);
+            let sample_step = if whole_scale { 1 } else { (total_chunks / 8).max(1) };
             let mut max_v = 0.0f32;
             let mut any_valid = false;
             let is_f32_nodata = |x: f32| -> bool {
