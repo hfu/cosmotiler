@@ -304,10 +304,10 @@ pub const KEYS: &[&str] = &[
     "address_levels",
 ];
 
-/// The position of a key in [`KEYS`].
+/// The position of a key in [`KEYS`], or `None` if it is not a known key.
 #[inline]
-pub fn key_id(key: &str) -> u16 {
-    match key {
+pub fn key_id_opt(key: &str) -> Option<u16> {
+    Some(match key {
         "kind" => 0,
         "kind_detail" => 1,
         "name" => 2,
@@ -603,8 +603,14 @@ pub fn key_id(key: &str) -> u16 {
         "postcode" => 292,
         "postal_city" => 293,
         "address_levels" => 294,
-        _ => panic!("attribute key {key:?} is not in props::KEYS"),
-    }
+        _ => return None,
+    })
+}
+
+/// The position of a key in [`KEYS`].
+#[inline]
+pub fn key_id(key: &str) -> u16 {
+    key_id_opt(key).unwrap_or_else(|| panic!("attribute key {key:?} is not in props::KEYS"))
 }
 
 /// An attribute's value.
@@ -696,6 +702,13 @@ impl Props {
             }
             None => self.attrs.push(Attr { key, val, min }),
         }
+    }
+
+    /// Appends a new attribute whose `key` is guaranteed not yet present in `self`.
+    #[inline]
+    pub fn push_new(&mut self, key: &'static str, val: impl Into<Val>, min: u8) {
+        debug_assert!(!self.attrs.iter().any(|a| a.key == key), "duplicate key {key}");
+        self.attrs.push(Attr { key, val: val.into(), min });
     }
 
     pub fn get(&self, key: &str) -> Option<&Val> {
@@ -807,6 +820,63 @@ pub fn encode(p: &Props, out: &mut Vec<u8>) {
     }
 }
 
+/// Props from the bytes [`encode`] wrote, keeping only attributes visible at zoom `z` (`min <= z`).
+pub fn decode_at(b: &[u8], z: u8) -> Props {
+    let mut pos = 0;
+    let n = get_varint(b, &mut pos) as usize;
+    let mut attrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut key = b[pos] as usize;
+        if key == WIDE as usize {
+            pos += 1;
+            key += b[pos] as usize;
+        }
+        let min = b[pos + 1];
+        let ty = b[pos + 2];
+        pos += 3;
+        if min > z {
+            match ty {
+                STR => {
+                    let len = get_varint(b, &mut pos) as usize;
+                    pos += len;
+                }
+                INT => {
+                    let _ = get_varint(b, &mut pos);
+                }
+                FALSE | TRUE => {}
+                FLOAT => {
+                    pos += 8;
+                }
+                t => panic!("unknown attribute type {t}"),
+            }
+            continue;
+        }
+        let key = KEYS[key];
+        let val = match ty {
+            STR => {
+                let len = get_varint(b, &mut pos) as usize;
+                let s = std::str::from_utf8(&b[pos..pos + len]).expect("props hold UTF-8");
+                pos += len;
+                Val::Str(s.into())
+            }
+            INT => {
+                let z = get_varint(b, &mut pos);
+                Val::Int(((z >> 1) as i64) ^ -((z & 1) as i64))
+            }
+            FALSE => Val::Bool(false),
+            TRUE => Val::Bool(true),
+            FLOAT => {
+                let f = f64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                Val::Float(f)
+            }
+            t => panic!("unknown attribute type {t}"),
+        };
+        attrs.push(Attr { key, val, min: 0 });
+    }
+    Props { attrs }
+}
+
 /// Props from the bytes [`encode`] wrote.
 pub fn decode(b: &[u8]) -> Props {
     let mut pos = 0;
@@ -903,18 +973,24 @@ impl PropsTable {
     }
 
     pub fn at(&self, id: u32, z: u8) -> Props {
-        self.get(id).at(z)
+        decode_at(self.entry(id), z)
     }
 }
 
 /// Read-only lookup so `tiler::group` works with both `&[Props]` and `&PropsTable`.
 pub trait PropsLookup: Sync {
     fn get_props(&self, id: u32) -> Props;
+    fn get_props_at(&self, id: u32, z: u8) -> Props {
+        self.get_props(id).at(z)
+    }
 }
 
 impl PropsLookup for [Props] {
     fn get_props(&self, id: u32) -> Props {
         self[id as usize].clone()
+    }
+    fn get_props_at(&self, id: u32, z: u8) -> Props {
+        self[id as usize].at(z)
     }
 }
 
@@ -922,15 +998,27 @@ impl PropsLookup for Vec<Props> {
     fn get_props(&self, id: u32) -> Props {
         self[id as usize].clone()
     }
+    fn get_props_at(&self, id: u32, z: u8) -> Props {
+        self[id as usize].at(z)
+    }
 }
 
 impl PropsLookup for PropsTable {
     fn get_props(&self, id: u32) -> Props {
         self.get(id)
     }
+    fn get_props_at(&self, id: u32, z: u8) -> Props {
+        self.at(id, z)
+    }
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Hash of an encoded [`Props`] byte slice (matches [`PropsInterner`]).
+#[inline]
+pub fn hash_encoded(bytes: &[u8]) -> u64 {
+    hash(bytes)
+}
 
 fn hash(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -980,8 +1068,7 @@ impl PropsInterner {
         Ok(PropsInterner { table, ..Default::default() })
     }
 
-    fn intern_on_disk(&mut self, scratch: &[u8]) -> u32 {
-        let h = hash(scratch);
+    fn intern_on_disk(&mut self, scratch: &[u8], h: u64) -> u32 {
         let mask = self.slots.len() - 1;
         let mut pos = h as usize & mask;
         loop {
@@ -1007,6 +1094,39 @@ impl PropsInterner {
         self.hashes.push(h as u32);
         self.slots[pos] = id;
         id
+    }
+
+    /// Pre-sizes the hash index for `expected` distinct property sets to avoid repeated rehashes.
+    pub fn reserve(&mut self, expected: usize) {
+        if expected == 0 {
+            return;
+        }
+        let needed = (expected.saturating_mul(10) / 7 + 1).next_power_of_two().max(1024);
+        if needed <= self.slots.len() {
+            return;
+        }
+        if self.table.is_empty() {
+            self.slots = vec![EMPTY_SLOT; needed];
+            self.table.starts.reserve(expected);
+            if self.table.disk.is_some() {
+                self.hashes.reserve(expected);
+            }
+            return;
+        }
+        let mask = needed - 1;
+        let mut slots = vec![EMPTY_SLOT; needed];
+        for id in 0..self.table.len() as u32 {
+            let h = match self.hashes.get(id as usize) {
+                Some(&h) => h as usize,
+                None => hash(self.table.entry(id)) as usize,
+            };
+            let mut pos = h & mask;
+            while slots[pos] != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = id;
+        }
+        self.slots = slots;
     }
 
     pub fn len(&self) -> usize {
@@ -1043,6 +1163,33 @@ impl PropsInterner {
         self.slots = slots;
     }
 
+    /// Interns a pre-encoded [`Props`] slice whose hash `h = hash_encoded(encoded)` was computed
+    /// off-thread. Produces the exact same IDs and table bytes as [`PropsInterner::intern`].
+    pub fn intern_encoded(&mut self, encoded: &[u8], h: u64) -> u32 {
+        if (self.table.len() + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        if self.table.disk.is_some() {
+            return self.intern_on_disk(encoded, h);
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = h as usize & mask;
+        loop {
+            let cur = self.slots[pos];
+            if cur == EMPTY_SLOT {
+                let id = self.table.len() as u32;
+                self.table.starts.push(self.table.bytes.len() as u64);
+                self.table.bytes.extend_from_slice(encoded);
+                self.slots[pos] = id;
+                return id;
+            }
+            if self.table.entry(cur) == encoded {
+                return cur;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
     pub fn intern(&mut self, p: &Props) -> u32 {
         if (self.table.len() + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
@@ -1050,27 +1197,8 @@ impl PropsInterner {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
         encode(p, &mut scratch);
-        if self.table.disk.is_some() {
-            let id = self.intern_on_disk(&scratch);
-            self.scratch = scratch;
-            return id;
-        }
-        let mask = self.slots.len() - 1;
-        let mut pos = hash(&scratch) as usize & mask;
-        let id = loop {
-            let cur = self.slots[pos];
-            if cur == EMPTY_SLOT {
-                let id = self.table.len() as u32;
-                self.table.starts.push(self.table.bytes.len() as u64);
-                self.table.bytes.extend_from_slice(&scratch);
-                self.slots[pos] = id;
-                break id;
-            }
-            if self.table.entry(cur) == scratch.as_slice() {
-                break cur;
-            }
-            pos = (pos + 1) & mask;
-        };
+        let h = hash(&scratch);
+        let id = self.intern_encoded(&scratch, h);
         self.scratch = scratch;
         id
     }
@@ -1149,6 +1277,27 @@ mod tests {
     }
 
     #[test]
+    fn intern_encoded_and_reserve_match_intern() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut direct = PropsInterner::on_disk_by(dir.path(), 256).unwrap();
+        let mut pre = PropsInterner::on_disk_by(dir.path(), 256).unwrap();
+        pre.reserve(1024);
+        let all: Vec<Props> = (0..1000i64).map(|i| i % 500).map(|i| Props::new().with("name", format!("item-{i}")).with_from("rank", i, (i % 15) as u8)).collect();
+        let mut buf = Vec::new();
+        for p in &all {
+            buf.clear();
+            encode(p, &mut buf);
+            let h = hash_encoded(&buf);
+            assert_eq!(pre.intern_encoded(&buf, h), direct.intern(p));
+        }
+        let (t1, t2) = (direct.into_table(), pre.into_table());
+        assert_eq!(t1.len(), t2.len());
+        for id in 0..t1.len() as u32 {
+            assert_eq!(t1.get(id), t2.get(id));
+        }
+    }
+
+    #[test]
     fn key_id_matches_keys_index() {
         for (i, &k) in KEYS.iter().enumerate() {
             assert_eq!(key_id(k) as usize, i, "key_id({k:?}) mismatch");
@@ -1164,6 +1313,9 @@ mod tests {
         let mut b = vec![];
         encode(&p, &mut b);
         assert_eq!(decode(&b), p);
+        for z in 0..=15 {
+            assert_eq!(decode_at(&b, z), p.at(z), "zoom {z}");
+        }
         assert!(KEYS.len() < 255 + 256);
     }
 }

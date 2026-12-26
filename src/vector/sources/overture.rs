@@ -4,12 +4,16 @@
 //! by its `type` column, as Protomaps' `download-overture.sh` makes one with DuckDB.
 
 use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaData;
-use parquet::file::reader::FileReader;
+use parquet::file::reader::{ChunkReader, FileReader, Length};
 use parquet::file::serialized_reader::SerializedFileReader;
 use parquet::file::statistics::Statistics;
 use parquet::record::Field;
@@ -19,7 +23,7 @@ use rayon::prelude::*;
 use crate::schema::{Class, Draw, Props, PropsInterner, PropsTable, Schema};
 use crate::spill::Spill;
 use crate::vector::geom::{Feature, Geom, Pt, Rect, area_world};
-use crate::vector::sources::osm::{BlockOut, cut_features_within, intern_and_spill};
+use crate::vector::sources::osm::{BlockOut, cut_features_within};
 
 /// The columns that are not attributes: the geometry, and the box that finds it.
 const GEOMETRY: &str = "geometry";
@@ -101,12 +105,13 @@ pub fn items(f: &Field) -> &[Field] {
 
 /// A value as JSON, as Planetiler (Jackson) writes one: struct fields in the file's order.
 pub fn json(f: &Field) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     write_json(f, &mut out);
     out
 }
 
 fn write_json(f: &Field, out: &mut String) {
+    use std::fmt::Write;
     match f {
         Field::Null => out.push_str("null"),
         Field::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -150,45 +155,74 @@ fn write_json(f: &Field, out: &mut String) {
             }
             out.push('}');
         }
-        Field::Float(v) => out.push_str(&java_double(f64::from(*v))),
-        Field::Double(v) => out.push_str(&java_double(*v)),
-        // Integers of every width.
-        v => out.push_str(&v.to_string()),
+        Field::Byte(v) => _ = write!(out, "{v}"),
+        Field::Short(v) => _ = write!(out, "{v}"),
+        Field::Int(v) => _ = write!(out, "{v}"),
+        Field::Long(v) => _ = write!(out, "{v}"),
+        Field::UByte(v) => _ = write!(out, "{v}"),
+        Field::UShort(v) => _ = write!(out, "{v}"),
+        Field::UInt(v) => _ = write!(out, "{v}"),
+        Field::ULong(v) => _ = write!(out, "{v}"),
+        Field::Float(v) => write_java_double(f64::from(*v), out),
+        Field::Double(v) => write_java_double(*v, out),
+        v => _ = write!(out, "{v}"),
     }
 }
 
 fn write_str(s: &str, out: &mut String) {
     use std::fmt::Write;
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c < ' ' => _ = write!(out, "\\u{:04X}", c as u32),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                _ => _ = write!(out, "\\u{:04X}", b),
+            }
+            start = i + 1;
         }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
 
 /// A double as Java writes it: `1.0`, `0.001`, `1.0E-4`, `1.2345678E7`.
-fn java_double(v: f64) -> String {
+fn write_java_double(v: f64, out: &mut String) {
+    use std::fmt::Write;
     if !v.is_finite() {
-        return if v.is_nan() { "\"NaN\"" } else if v > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" }.to_string();
+        out.push_str(if v.is_nan() { "\"NaN\"" } else if v > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" });
+        return;
     }
     if v == 0.0 || (1e-3..1e7).contains(&v.abs()) {
-        return format!("{v:?}");
+        _ = write!(out, "{v:?}");
+        return;
     }
-    let s = format!("{v:E}");
-    match s.split_once('E') {
-        Some((m, e)) if !m.contains('.') => format!("{m}.0E{e}"),
-        _ => s,
+    let start = out.len();
+    _ = write!(out, "{v:E}");
+    if let Some(rel) = out[start..].find('E') {
+        if !out[start..start + rel].contains('.') {
+            out.insert_str(start + rel, ".0");
+        }
     }
+}
+
+#[cfg(test)]
+fn java_double(v: f64) -> String {
+    let mut s = String::new();
+    write_java_double(v, &mut s);
+    s
 }
 
 /// A file, and the type it is of when its path says it; else each row's `type` does.
@@ -240,9 +274,103 @@ pub struct Stats {
     pub across_faces: u64,
 }
 
-fn open(path: &Path) -> Result<SerializedFileReader<File>> {
+/// Thread-safe Parquet [`ChunkReader`] backed by `pread` (`FileExt::read_at`), so multiple row
+/// groups of the same file can be read concurrently without racing on a shared seek offset.
+struct PreadFile {
+    file: Arc<File>,
+    len: u64,
+}
+
+struct PreadReader {
+    file: Arc<File>,
+    pos: u64,
+    len: u64,
+}
+
+impl Read for PreadReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let max = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let n = self.file.read_at(&mut buf[..max], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Length for PreadFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl ChunkReader for PreadFile {
+    type T = PreadReader;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(PreadReader { file: Arc::clone(&self.file), pos: start, len: self.len })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if start.saturating_add(length as u64) > self.len {
+            return Err(ParquetError::EOF(format!("expected {length} bytes at {start}, file len is {}", self.len)));
+        }
+        let mut buf = vec![0u8; length];
+        let mut filled = 0;
+        while filled < length {
+            let n = self.file.read_at(&mut buf[filled..], start + filled as u64)?;
+            if n == 0 {
+                return Err(ParquetError::EOF(format!("unexpected EOF at {}", start + filled as u64)));
+            }
+            filled += n;
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+fn open(path: &Path) -> Result<SerializedFileReader<PreadFile>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    SerializedFileReader::new(file).with_context(|| format!("reading {} as Parquet", path.display()))
+    let len = file.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+    SerializedFileReader::new(PreadFile { file: Arc::new(file), len }).with_context(|| format!("reading {} as Parquet", path.display()))
+}
+
+/// Pre-encoded output of cutting a chunk of features: properties are already serialized and
+/// hashed on worker threads so the ordered spill thread only interns and appends bytes.
+struct EncodedBlock {
+    pieces: Vec<crate::vector::tiler::Piece>,
+    prop_bytes: Vec<u8>,
+    prop_ends: Vec<u32>,
+    prop_hashes: Vec<u64>,
+    across_faces: u64,
+}
+
+fn encode_block(o: BlockOut) -> EncodedBlock {
+    let mut prop_bytes = Vec::with_capacity(o.props.len() * 32);
+    let mut prop_ends = Vec::with_capacity(o.props.len());
+    let mut prop_hashes = Vec::with_capacity(o.props.len());
+    for p in &o.props {
+        let start = prop_bytes.len();
+        crate::vector::props::encode(p, &mut prop_bytes);
+        let h = crate::vector::props::hash_encoded(&prop_bytes[start..]);
+        prop_ends.push(prop_bytes.len() as u32);
+        prop_hashes.push(h);
+    }
+    EncodedBlock { pieces: o.pieces, prop_bytes, prop_ends, prop_hashes, across_faces: o.across_faces }
+}
+
+fn intern_and_spill_encoded(interner: &mut PropsInterner, mut b: EncodedBlock, out: &mut Spill) -> Result<()> {
+    let mut map = Vec::with_capacity(b.prop_ends.len());
+    let mut start = 0usize;
+    for (&end, &h) in b.prop_ends.iter().zip(&b.prop_hashes) {
+        let end = end as usize;
+        map.push(interner.intern_encoded(&b.prop_bytes[start..end], h));
+        start = end;
+    }
+    for (_, f) in &mut b.pieces {
+        f.props = map[f.props as usize];
+    }
+    out.add(b.pieces)
 }
 
 /// Read every file under `path` and cut what the schema makes of its rows into tile pieces of
@@ -253,17 +381,19 @@ pub fn read(schema: &dyn Schema, proj: &dyn crate::core::projection::TileProject
     let mut sources = sources(path)?;
     let wanted = |kind: &str| schema.overture_types().is_none_or(|t| t.contains(&kind));
     sources.retain(|s| s.kind.as_deref().is_none_or(wanted));
-    let mut groups: Vec<(&Source, usize)> = vec![];
+    let mut readers: Vec<Arc<SerializedFileReader<PreadFile>>> = Vec::with_capacity(sources.len());
+    let mut groups: Vec<(usize, usize)> = vec![];
     let mut unknown = std::collections::BTreeSet::new();
-    for s in &sources {
-        let file = open(&s.path)?;
-        groups.extend((0..file.num_row_groups()).filter(|&g| within.is_none_or(|b| group_meets(file.metadata().row_group(g), b))).map(|g| (s, g)));
+    for (si, s) in sources.iter().enumerate() {
+        let file = Arc::new(open(&s.path)?);
+        groups.extend((0..file.num_row_groups()).filter(|&g| within.is_none_or(|b| group_meets(file.metadata().row_group(g), b))).map(|g| (si, g)));
         let columns = file.metadata().file_metadata().schema().get_fields();
         if s.kind.is_none() && !columns.iter().any(|c| c.name() == TYPE) {
             bail!("{}: not Overture Maps: neither a folder of its path (type=water) nor a column `{TYPE}` says of what type it is", s.path.display());
         }
         let known = |n: &str| [GEOMETRY, BBOX, THEME, TYPE].contains(&n) || key(n).is_some();
         unknown.extend(columns.iter().map(|c| c.name()).filter(|n| !known(n)).map(|n| s.kind.as_ref().map_or(n.to_string(), |k| format!("{k}.{n}"))));
+        readers.push(file);
     }
     if !unknown.is_empty() {
         eprintln!("warning: columns Cosmotiler does not know are left out: {}", unknown.into_iter().collect::<Vec<_>>().join(", "));
@@ -271,39 +401,145 @@ pub fn read(schema: &dyn Schema, proj: &dyn crate::core::projection::TileProject
     let mut stats = Stats { files: sources.len(), ..Default::default() };
     // Most features have properties of their own: more than fits in memory, for a country.
     let mut interner = PropsInterner::on_disk(out.dir()).context("making the table of properties")?;
+    let est_rows: usize = groups.iter().map(|&(si, g)| readers[si].metadata().row_group(g).num_rows().max(0) as usize).sum();
+    interner.reserve(est_rows.min(1 << 20));
     // Tiles of other projections are not left out by a box.
     let tiles = within.filter(|_| proj.faces() == 1).map(|r| [r.x0, r.y0, r.x1, r.y1]);
-    let cut = |fs: &[Feature]| -> Vec<BlockOut> {
+    let cut_encode = |fs: &[Feature]| -> Vec<EncodedBlock> {
         fs.par_chunks(512)
             .map(|fs| {
                 let mut o = BlockOut::default();
                 cut_features_within(schema, proj, fs, min, max, tiles, &mut o);
-                o
+                encode_block(o)
             })
             .collect()
     };
-    for o in cut(&extra) {
+    for o in cut_encode(&extra) {
         stats.across_faces += o.across_faces;
-        intern_and_spill(&mut interner, o.pieces, o.props, out)?;
+        intern_and_spill_encoded(&mut interner, o, out)?;
     }
     drop(extra);
-    // As many row groups at a time as there are threads, added in the files' order: the same
-    // input gives the same tiles.
-    for window in groups.chunks(rayon::current_num_threads().max(1)) {
-        let read: Vec<(Vec<BlockOut>, u64)> = window
-            .par_iter()
-            .map(|(s, g)| {
-                let (features, rows) = read_group(schema, s, *g, within).with_context(|| format!("in {}, row group {g}", s.path.display()))?;
-                Ok((cut(&features), rows))
-            })
-            .collect::<Result<_>>()?;
-        for (outs, rows) in read {
-            stats.rows += rows;
-            for o in outs {
-                stats.across_faces += o.across_faces;
-                intern_and_spill(&mut interner, o.pieces, o.props, out)?;
+    // Pipeline row groups across worker threads with a dedicated ordered spill thread so workers
+    // never stall on a window barrier or on serial interning/spilling, while preserving exact
+    // file/row-group order for deterministic output.
+    let n_groups = groups.len();
+    if n_groups > 0 {
+        let threads = rayon::current_num_threads().max(1);
+        let max_in_flight = (threads * 2).max(4);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<(Vec<EncodedBlock>, u64)>)>();
+        let gate = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
+        let next_dispatch = std::sync::atomic::AtomicUsize::new(0);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let groups_ref = &groups;
+        let sources_ref = &sources;
+        let readers_ref = &readers;
+        let gate_ref = &gate;
+        let next_ref = &next_dispatch;
+        let aborted_ref = &aborted;
+
+        let spill_res: Result<()> = std::thread::scope(|sc| {
+            let n_workers = threads.min(n_groups);
+            let mut workers = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let tx = tx.clone();
+                workers.push(sc.spawn(move || {
+                    loop {
+                        if aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= n_groups {
+                            break;
+                        }
+                        // Backpressure: keep at most `max_in_flight` row groups ahead of the
+                        // committed frontier so reorder memory stays bounded and deadlock-free.
+                        {
+                            let mut committed = gate_ref.0.lock().unwrap();
+                            while idx >= *committed + max_in_flight && !aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                                committed = gate_ref.1.wait(committed).unwrap();
+                            }
+                        }
+                        if aborted_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let (si, g) = groups_ref[idx];
+                        let s = &sources_ref[si];
+                        let res = read_group(schema, &readers_ref[si], s, g, within)
+                            .with_context(|| format!("in {}, row group {g}", s.path.display()))
+                            .map(|(features, rows)| {
+                                // Already running `n_workers` threads across row groups; cut on
+                                // this thread in 512-feature blocks to avoid oversubscribing
+                                // Rayon's thread pool (only fan out when few groups remain).
+                                let blocks = if n_groups < threads && features.len() > 2048 {
+                                    cut_encode(&features)
+                                } else {
+                                    features
+                                        .chunks(512)
+                                        .map(|fs| {
+                                            let mut o = BlockOut::default();
+                                            cut_features_within(schema, proj, fs, min, max, tiles, &mut o);
+                                            encode_block(o)
+                                        })
+                                        .collect()
+                                };
+                                (blocks, rows)
+                            });
+                        if tx.send((idx, res)).is_err() {
+                            break;
+                        }
+                    }
+                }));
             }
-        }
+            drop(tx);
+
+            let mut pending: std::collections::BTreeMap<usize, (Vec<EncodedBlock>, u64)> = std::collections::BTreeMap::new();
+            let mut next_commit = 0usize;
+            let mut err: Option<anyhow::Error> = None;
+            for (idx, res) in rx {
+                if err.is_some() {
+                    continue;
+                }
+                match res {
+                    Ok(item) => {
+                        pending.insert(idx, item);
+                        let mut advanced = false;
+                        while let Some((outs, rows)) = pending.remove(&next_commit) {
+                            stats.rows += rows;
+                            for o in outs {
+                                stats.across_faces += o.across_faces;
+                                if let Err(e) = intern_and_spill_encoded(&mut interner, o, out) {
+                                    err = Some(e);
+                                    aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            if err.is_some() {
+                                break;
+                            }
+                            next_commit += 1;
+                            advanced = true;
+                        }
+                        if advanced || err.is_some() {
+                            *gate_ref.0.lock().unwrap() = next_commit;
+                            gate_ref.1.notify_all();
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        aborted_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        gate_ref.1.notify_all();
+                    }
+                }
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        });
+        spill_res?;
     }
     stats.features = interner.len() as u64;
     Ok((interner.into_table(), stats))
@@ -326,19 +562,44 @@ pub(crate) fn group_meets(g: &RowGroupMetaData, b: Rect) -> bool {
 }
 
 /// The features the schema makes of a row group's rows, and the number of rows.
-fn read_group(schema: &dyn Schema, s: &Source, g: usize, within: Option<Rect>) -> Result<(Vec<Feature>, u64)> {
-    let file = open(&s.path)?;
+fn read_group(schema: &dyn Schema, file: &SerializedFileReader<PreadFile>, s: &Source, g: usize, within: Option<Rect>) -> Result<(Vec<Feature>, u64)> {
     let group = file.get_row_group(g)?;
     let root = file.metadata().file_metadata().schema();
-    let fields: Vec<Arc<Type>> = root.get_fields().iter().filter(|f| f.name() != BBOX || within.is_some()).cloned().collect();
+    let proj_cols = s.kind.as_deref().and_then(|k| schema.overture_columns(k));
+    let needs_size = schema.overture_needs_size();
+    let fields: Vec<Arc<Type>> = root
+        .get_fields()
+        .iter()
+        .filter(|f| {
+            let n = f.name();
+            if n == BBOX {
+                return within.is_some();
+            }
+            if n == GEOMETRY {
+                return true;
+            }
+            if n == TYPE {
+                return s.kind.is_none();
+            }
+            if n == THEME {
+                return false;
+            }
+            proj_cols.is_none_or(|cols| cols.contains(&n))
+        })
+        .cloned()
+        .collect();
     let wanted = Type::group_type_builder(root.name()).with_fields(fields).build()?;
+    let wanted_fields = wanted.get_fields();
+    let bbox_idx = if within.is_some() { wanted_fields.iter().position(|f| f.name() == BBOX) } else { None };
+    let geom_idx = wanted_fields.iter().position(|f| f.name() == GEOMETRY).with_context(|| format!("no column `{GEOMETRY}`"))?;
+    let type_idx = if s.kind.is_none() { wanted_fields.iter().position(|f| f.name() == TYPE) } else { None };
     let mut out = vec![];
     let mut rows = 0;
     for row in group.get_row_iter(Some(wanted))? {
         let mut columns = row?.into_columns();
-        let bbox = columns.iter().position(|(n, _)| n == BBOX).map(|at| columns.remove(at).1);
-        if let (Some(b), Some(bbox)) = (within, bbox) {
-            let side = |name| child(&bbox, name).and_then(as_f64);
+        if let (Some(b), Some(bi)) = (within, bbox_idx) {
+            let bbox = &columns[bi].1;
+            let side = |name| child(bbox, name).and_then(as_f64);
             if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (side("xmin"), side("ymin"), side("xmax"), side("ymax"))
                 && (x0 > b.x1 || x1 < b.x0 || y0 > b.y1 || y1 < b.y0)
             {
@@ -346,17 +607,26 @@ fn read_group(schema: &dyn Schema, s: &Source, g: usize, within: Option<Rect>) -
             }
         }
         rows += 1;
-        let Some(at) = columns.iter().position(|(n, _)| n == GEOMETRY) else { bail!("no column `{GEOMETRY}`") };
-        let Field::Bytes(wkb) = columns.remove(at).1 else { continue };
+        let geom_field = std::mem::replace(&mut columns[geom_idx].1, Field::Null);
+        let Field::Bytes(wkb) = geom_field else { continue };
         let geoms = crate::vector::sources::gpkg::wkb(wkb.data())?;
-        let own = columns.iter().position(|(n, _)| n == TYPE).map(|at| columns.remove(at).1);
-        columns.retain(|(n, _)| n != THEME);
+        let own = type_idx.map(|ti| std::mem::replace(&mut columns[ti].1, Field::Null));
+        if let Some(bi) = bbox_idx {
+            columns[bi].1 = Field::Null;
+        }
         let Some(kind) = s.kind.as_deref().or(own.as_ref().and_then(as_str)) else { continue };
         let (draw, size) = match geoms.first() {
             None => continue,
             Some(Geom::Point(_)) => (Draw::Point, 0.0),
-            Some(Geom::Line(_)) => (Draw::Line, geoms.iter().map(|g| if let Geom::Line(l) = g { length_world(l) } else { 0.0 }).sum()),
-            Some(Geom::Area(ps)) => (Draw::Polygon, area_world(ps).sqrt()),
+            Some(Geom::Line(_)) => (
+                Draw::Line,
+                if needs_size {
+                    geoms.iter().map(|g| if let Geom::Line(l) = g { length_world(l) } else { 0.0 }).sum()
+                } else {
+                    0.0
+                },
+            ),
+            Some(Geom::Area(ps)) => (Draw::Polygon, if needs_size { area_world(ps).sqrt() } else { 0.0 }),
         };
         let made = schema.overture(&Record { kind, columns: &columns, draw, size });
         for (class, part) in made {
@@ -422,8 +692,9 @@ pub fn zoom_for_size(size: f64, px: f64, at_most: u8) -> u8 {
 }
 
 /// The attribute a column is written as, if there is one of its name.
+#[inline]
 pub fn key(name: &str) -> Option<&'static str> {
-    crate::vector::props::KEYS.iter().find(|k| **k == name).copied()
+    crate::vector::props::key_id_opt(name).map(|i| crate::vector::props::KEYS[i as usize])
 }
 
 /// A value as an attribute's: text, numbers and booleans as they are, nested ones as JSON.
@@ -439,6 +710,23 @@ pub fn set(p: &mut Props, key: &'static str, f: &Field, min: u8) {
         Field::Float(v) => p.set(key, f64::from(*v), min),
         Field::Double(v) => p.set(key, *v, min),
         nested => p.set(key, json(nested), min),
+    }
+}
+
+/// Same as [`set`], appending directly when `key` is known not yet present in `p`.
+#[inline]
+pub fn set_new(p: &mut Props, key: &'static str, f: &Field, min: u8) {
+    match f {
+        Field::Null => {}
+        Field::Bool(b) => p.push_new(key, *b, min),
+        Field::Str(s) => p.push_new(key, s.as_str(), min),
+        Field::Byte(v) => p.push_new(key, i64::from(*v), min),
+        Field::Short(v) => p.push_new(key, i64::from(*v), min),
+        Field::Int(v) => p.push_new(key, i64::from(*v), min),
+        Field::Long(v) => p.push_new(key, *v, min),
+        Field::Float(v) => p.push_new(key, f64::from(*v), min),
+        Field::Double(v) => p.push_new(key, *v, min),
+        nested => p.push_new(key, json(nested), min),
     }
 }
 

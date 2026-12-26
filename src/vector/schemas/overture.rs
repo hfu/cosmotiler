@@ -9,7 +9,7 @@
 use parquet::record::Field;
 
 use crate::vector::schema::{Class, Draw, Made, Props, Schema, Shape, TileProps, layer_index};
-use crate::vector::sources::overture::{Part, Record, as_f64, as_str, child, items, key, set, zoom_for_size};
+use crate::vector::sources::overture::{Part, Record, as_f64, as_str, child, items, key, set, set_new, zoom_for_size};
 use crate::vector::tiler::TileFeature;
 
 /// The types, by theme.
@@ -40,6 +40,7 @@ pub struct Overture;
 /// Every column, from the zoom the feature is 16 pixels large at, `always` at the latest.
 fn full_tags(r: &Record<'_>, p: &mut Props, always: u8) {
     let min = zoom_for_size(r.size, 16.0, always);
+    p.attrs.reserve(r.columns.len() + 1);
     for (name, f) in r.columns {
         if matches!(f, Field::Null) {
             continue;
@@ -48,12 +49,12 @@ fn full_tags(r: &Record<'_>, p: &mut Props, always: u8) {
             // Names that hold for a part of the feature only are left to who reads `names`.
             let by_part = child(f, "rules").is_some_and(|rules| items(rules).iter().any(|r| child(r, "between").is_some()));
             if !by_part && let Some(primary) = child(f, "primary") {
-                set(p, "@name", primary, min);
+                set_new(p, "@name", primary, min);
             }
         }
         // A column a later release adds is left out until it is in KEYS.
         if let Some(k) = key(name) {
-            set(p, k, f, min);
+            set_new(p, k, f, min);
         }
     }
 }

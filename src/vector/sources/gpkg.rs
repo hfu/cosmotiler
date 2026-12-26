@@ -298,6 +298,19 @@ impl Wkb<'_> {
     }
     fn points(&mut self, little: bool, dims: usize) -> Result<Vec<Pt>> {
         let n = self.u32(little)? as usize;
+        if little && dims == 2 {
+            let need = n.checked_mul(16).context("WKB point count overflow")?;
+            let end = self.at.checked_add(need).context("WKB too short")?;
+            let slice = self.b.get(self.at..end).context("WKB too short")?;
+            self.at = end;
+            let mut out = Vec::with_capacity(n);
+            for c in slice.chunks_exact(16) {
+                let x = f64::from_le_bytes(c[0..8].try_into().unwrap());
+                let y = f64::from_le_bytes(c[8..16].try_into().unwrap());
+                out.push([x, y]);
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(n.min(self.b.len() / 16));
         for _ in 0..n {
             let x = self.f64(little)?;
@@ -396,6 +409,37 @@ pub fn geometry(blob: &[u8]) -> Result<Vec<Geom>> {
 
 /// The geometry in plain WKB, as [`geometry`] gives it.
 pub fn wkb(b: &[u8]) -> Result<Vec<Geom>> {
+    // Fast path for the common 2D little-endian single-geometry cases (Point, LineString, single-ring Polygon).
+    if b.len() >= 5 && b[0] == 1 {
+        let raw = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+        match raw {
+            1 if b.len() >= 21 => {
+                let x = f64::from_le_bytes(b[5..13].try_into().unwrap());
+                let y = f64::from_le_bytes(b[13..21].try_into().unwrap());
+                return Ok(if x.is_finite() && y.is_finite() { vec![Geom::Point([x, y])] } else { vec![] });
+            }
+            2 if b.len() >= 9 => {
+                let mut w = Wkb { b, at: 5 };
+                let pts = w.points(true, 2)?;
+                return Ok(if pts.len() >= 2 { vec![Geom::Line(pts)] } else { vec![] });
+            }
+            3 if b.len() >= 9 => {
+                let n_rings = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
+                if n_rings == 1 {
+                    let mut w = Wkb { b, at: 9 };
+                    let mut outer = w.points(true, 2)?;
+                    if outer.len() < 4 {
+                        return Ok(vec![]);
+                    }
+                    if signed_area(&outer) < 0.0 {
+                        outer.reverse();
+                    }
+                    return Ok(vec![Geom::Area(vec![(outer, vec![])])]);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut w = Wkb { b, at: 0 };
     let (mut lines, mut points, mut polygons) = (vec![], vec![], vec![]);
     w.geometry(&mut lines, &mut points, &mut polygons)?;

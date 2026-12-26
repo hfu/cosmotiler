@@ -368,6 +368,12 @@ impl Schema for Protomaps {
     fn overture_types(&self) -> Option<&'static [&'static str]> {
         Some(&overture::TYPES)
     }
+    fn overture_columns(&self, kind: &str) -> Option<&'static [&'static str]> {
+        overture::columns(kind)
+    }
+    fn overture_needs_size(&self) -> bool {
+        false
+    }
     fn overture(&self, r: &crate::vector::sources::overture::Record<'_>) -> Vec<crate::vector::sources::overture::Part> {
         overture::make(r, &self.cx())
     }

@@ -291,6 +291,17 @@ pub trait Schema: Sync {
     fn overture_types(&self) -> Option<&'static [&'static str]> {
         None
     }
+    /// The attribute columns of Overture Maps type `kind` the schema reads (excluding `geometry`,
+    /// `bbox`, `type`, `theme`); `None` reads all columns.
+    fn overture_columns(&self, kind: &str) -> Option<&'static [&'static str]> {
+        let _ = kind;
+        None
+    }
+    /// Whether [`Schema::overture`] uses `Record::size` (line length / polygon sqrt area in world
+    /// coordinates). Returning `false` skips computing it for every row.
+    fn overture_needs_size(&self) -> bool {
+        true
+    }
     /// What a row of Overture Maps gives; its features are drawn as its geometry is, or as a part
     /// of its line.
     fn overture(&self, record: &crate::vector::sources::overture::Record<'_>) -> Vec<crate::vector::sources::overture::Part> {

@@ -24,6 +24,23 @@ use crate::vector::sources::overture::{Part, Record, as_f64, as_str, child, item
 /// The types the layers read.
 pub const TYPES: [&str; 11] = ["building", "building_part", "land", "land_use", "land_cover", "water", "infrastructure", "segment", "place", "division", "division_boundary"];
 
+/// The attribute columns read for each Overture type (enables Parquet column projection).
+pub fn columns(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "building" => &["level", "height", "num_floors"],
+        "building_part" => &["level", "height", "num_floors", "min_height"],
+        "land" => &["subtype", "class"],
+        "land_use" | "land_cover" => &["subtype"],
+        "water" => &["subtype", "names"],
+        "infrastructure" => &["subtype", "class", "names"],
+        "segment" => &["subtype", "class", "subclass", "names", "road_flags", "rail_flags", "access_restrictions", "level_rules"],
+        "place" => &["basic_category", "categories", "confidence", "wikidata", "names"],
+        "division" => &["country", "subtype", "class", "population", "wikidata", "names"],
+        "division_boundary" => &["class", "subtype", "is_disputed"],
+        _ => &[],
+    })
+}
+
 /// The name an object has, whatever its language.
 fn name<'a>(r: &'a Record<'_>) -> Option<&'a str> {
     r.get("names").and_then(|n| child(n, "primary")).and_then(as_str)

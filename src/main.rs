@@ -534,72 +534,45 @@ fn run_vector(args: &[String]) -> Result<()> {
         // thread count so concurrent smaller buckets stay within ~128 MB raw (~0.6-1 GB expanded).
         let big_threshold = ((128usize << 20) / rayon::current_num_threads().max(1)).clamp(8 << 20, 32 << 20) as u64;
         let (big, small): (Vec<_>, Vec<_>) = list.iter().copied().partition(|b| b.bytes() >= big_threshold);
-        let process_run = |tx: &std::sync::mpsc::SyncSender<_>, raw: Vec<tiler::Piece>| -> Result<()> {
+        let process_run = |tx: &std::sync::mpsc::SyncSender<_>, raw: Vec<tiler::Piece>, sorted: bool, par_tiles: bool| -> Result<()> {
             let t1 = Instant::now();
-            let (tiles, tprops) = tiler::group_vec(raw, &props);
+            let (mut tiles, tprops) = tiler::group_vec_with_order(raw, &props, sorted, par_tiles);
             ns_group.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            let enc = tiles
-                .into_par_iter()
-                .map(|(key, mut fs)| -> Result<_> {
-                    let tp0 = Instant::now();
-                    // The schema's work across the features of the tile.
-                    let mut tile_props = TileProps::new(&tprops);
-                    fs = schema.tile(key.0, max, fs, &mut tile_props);
-                    let count = fs.len();
-                    let key = if mercator {
-                        let (z, x, y) = tiler::to_xyz(key, &mut fs);
-                        (z, 0, x, y)
-                    } else {
-                        key
-                    };
-                    let tid = bundle::FaceWriters::tile_id(key.0, key.2, key.3)?;
-                    ns_tile_post.fetch_add(tp0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // Ultra-fast path for single full-tile squares (ocean, land, forest, water).
-                    if fs.len() == 1 {
-                        if let Some(wk) = is_full_square(&fs[0].geom) {
-                            let layer = fs[0].layer;
-                            let p = tile_props.get(fs[0].props);
-                            if let Some(hit) = TLS_FULL_SQUARES.with(|c| {
-                                let mut state = c.borrow_mut();
-                                if let Some((ml, mw, ref mp, ref marc)) = state.0 {
-                                    if ml == layer && mw == wk && mp == p {
-                                        return Some(Arc::clone(marc));
-                                    }
+            if par_tiles && tiles.len() > 1 {
+                tiles.sort_unstable_by_key(|(_, fs)| std::cmp::Reverse(fs.len()));
+            }
+            let encode_tile = |(key, mut fs): (tiler::TileKey, Vec<tiler::TileFeature>)| -> Result<_> {
+                let tp0 = Instant::now();
+                // The schema's work across the features of the tile.
+                let mut tile_props = TileProps::new(&tprops);
+                fs = schema.tile(key.0, max, fs, &mut tile_props);
+                let count = fs.len();
+                let key = if mercator {
+                    let (z, x, y) = tiler::to_xyz(key, &mut fs);
+                    (z, 0, x, y)
+                } else {
+                    key
+                };
+                let tid = bundle::FaceWriters::tile_id(key.0, key.2, key.3)?;
+                ns_tile_post.fetch_add(tp0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                // Ultra-fast path for single full-tile squares (ocean, land, forest, water).
+                if fs.len() == 1 {
+                    if let Some(wk) = is_full_square(&fs[0].geom) {
+                        let layer = fs[0].layer;
+                        let p = tile_props.get(fs[0].props);
+                        if let Some(hit) = TLS_FULL_SQUARES.with(|c| {
+                            let mut state = c.borrow_mut();
+                            if let Some((ml, mw, ref mp, ref marc)) = state.0 {
+                                if ml == layer && mw == wk && mp == p {
+                                    return Some(Arc::clone(marc));
                                 }
-                                let found = state.1.get(&(layer, wk, p.clone())).cloned();
-                                if let Some(ref arc) = found {
-                                    state.0 = Some((layer, wk, p.clone(), Arc::clone(arc)));
-                                }
-                                found
-                            }) {
-                                tile_cache_hits.fetch_add(1, Ordering::Relaxed);
-                                return Ok(((tid, key, TileBytes::Shared(hit)), count));
                             }
-                            let t2 = Instant::now();
-                            let mlt = tiler::encode_layers(&fs, &tile_props, mlt_profile, schema.layers())?;
-                            ns_encode.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            let t3 = Instant::now();
-                            let gz = bundle::gzip(&mlt)?;
-                            ns_gzip.fetch_add(t3.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            let cached = TLS_FULL_SQUARES.with(|c| {
-                                let mut state = c.borrow_mut();
-                                if state.1.len() < SIMPLE_TILE_CACHE_MAX {
-                                    let arc: Arc<[u8]> = Arc::from(gz.as_slice());
-                                    state.0 = Some((layer, wk, p.clone(), Arc::clone(&arc)));
-                                    state.1.insert((layer, wk, p.clone()), Arc::clone(&arc));
-                                    Some(arc)
-                                } else {
-                                    None
-                                }
-                            });
-                            return match cached {
-                                Some(arc) => Ok(((tid, key, TileBytes::Shared(arc)), count)),
-                                None => Ok(((tid, key, TileBytes::Owned(gz)), count)),
-                            };
-                        }
-                    }
-                    if let Some(skey) = simple_tile_key(&fs, &tile_props) {
-                        if let Some(hit) = TLS_SIMPLE_TILES.with(|c| c.borrow().get(&skey).cloned()) {
+                            let found = state.1.get(&(layer, wk, p.clone())).cloned();
+                            if let Some(ref arc) = found {
+                                state.0 = Some((layer, wk, p.clone(), Arc::clone(arc)));
+                            }
+                            found
+                        }) {
                             tile_cache_hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(((tid, key, TileBytes::Shared(hit)), count));
                         }
@@ -609,11 +582,12 @@ fn run_vector(args: &[String]) -> Result<()> {
                         let t3 = Instant::now();
                         let gz = bundle::gzip(&mlt)?;
                         ns_gzip.fetch_add(t3.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        let cached = TLS_SIMPLE_TILES.with(|c| {
-                            let mut map = c.borrow_mut();
-                            if map.len() < SIMPLE_TILE_CACHE_MAX {
+                        let cached = TLS_FULL_SQUARES.with(|c| {
+                            let mut state = c.borrow_mut();
+                            if state.1.len() < SIMPLE_TILE_CACHE_MAX {
                                 let arc: Arc<[u8]> = Arc::from(gz.as_slice());
-                                map.insert(skey, Arc::clone(&arc));
+                                state.0 = Some((layer, wk, p.clone(), Arc::clone(&arc)));
+                                state.1.insert((layer, wk, p.clone()), Arc::clone(&arc));
                                 Some(arc)
                             } else {
                                 None
@@ -624,15 +598,46 @@ fn run_vector(args: &[String]) -> Result<()> {
                             None => Ok(((tid, key, TileBytes::Owned(gz)), count)),
                         };
                     }
+                }
+                if let Some(skey) = simple_tile_key(&fs, &tile_props) {
+                    if let Some(hit) = TLS_SIMPLE_TILES.with(|c| c.borrow().get(&skey).cloned()) {
+                        tile_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(((tid, key, TileBytes::Shared(hit)), count));
+                    }
                     let t2 = Instant::now();
                     let mlt = tiler::encode_layers(&fs, &tile_props, mlt_profile, schema.layers())?;
                     ns_encode.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let t3 = Instant::now();
                     let gz = bundle::gzip(&mlt)?;
                     ns_gzip.fetch_add(t3.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    Ok(((tid, key, TileBytes::Owned(gz)), count))
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    let cached = TLS_SIMPLE_TILES.with(|c| {
+                        let mut map = c.borrow_mut();
+                        if map.len() < SIMPLE_TILE_CACHE_MAX {
+                            let arc: Arc<[u8]> = Arc::from(gz.as_slice());
+                            map.insert(skey, Arc::clone(&arc));
+                            Some(arc)
+                        } else {
+                            None
+                        }
+                    });
+                    return match cached {
+                        Some(arc) => Ok(((tid, key, TileBytes::Shared(arc)), count)),
+                        None => Ok(((tid, key, TileBytes::Owned(gz)), count)),
+                    };
+                }
+                let t2 = Instant::now();
+                let mlt = tiler::encode_layers(&fs, &tile_props, mlt_profile, schema.layers())?;
+                ns_encode.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let t3 = Instant::now();
+                let gz = bundle::gzip(&mlt)?;
+                ns_gzip.fetch_add(t3.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                Ok(((tid, key, TileBytes::Owned(gz)), count))
+            };
+            let enc = if par_tiles {
+                tiles.into_par_iter().map(encode_tile).collect::<Result<Vec<_>>>()?
+            } else {
+                tiles.into_iter().map(encode_tile).collect::<Result<Vec<_>>>()?
+            };
             let n: usize = enc.iter().map(|(_, c)| *c).sum();
             let enc: Vec<_> = enc.into_iter().map(|(t, _)| t).collect();
             let ts0 = Instant::now();
@@ -641,7 +646,9 @@ fn run_vector(args: &[String]) -> Result<()> {
             Ok(())
         };
         // The features of Overture Maps have long properties, each its own: those of a dense bucket
-        // would take many gigabytes at a time. Tiles are independent: some of them after others.
+        // would take many gigabytes at a time. Split into exact RUN-sized batches (preserving exact
+        // per-run property ID ordering) and schedule all runs in parallel (heaviest first) so all
+        // cores stay busy with no batch barrier while each worker only holds one run's decoded props.
         const RUN: usize = 50_000;
         let process_raw = |tx: &std::sync::mpsc::SyncSender<_>, mut raw: Vec<tiler::Piece>| -> Result<()> {
             if mercator {
@@ -653,17 +660,25 @@ fn run_vector(args: &[String]) -> Result<()> {
                 }
             }
             if !is_overture || raw.len() <= RUN {
-                return process_run(tx, raw);
+                return process_run(tx, raw, false, true);
             }
             raw.par_sort_by_key(|(key, _)| *key);
+            let mut runs: Vec<Vec<tiler::Piece>> = Vec::with_capacity(raw.len() / RUN + 1);
             let mut run: Vec<tiler::Piece> = Vec::with_capacity(RUN);
             for piece in raw {
                 if run.len() >= RUN && run.last().is_some_and(|l| l.0 != piece.0) {
-                    process_run(tx, std::mem::replace(&mut run, Vec::with_capacity(RUN)))?;
+                    runs.push(std::mem::replace(&mut run, Vec::with_capacity(RUN)));
                 }
                 run.push(piece);
             }
-            process_run(tx, run)
+            if !run.is_empty() {
+                runs.push(run);
+            }
+            if runs.len() == 1 {
+                return process_run(tx, runs.pop().unwrap(), true, true);
+            }
+            runs.sort_unstable_by_key(|r| std::cmp::Reverse(r.len()));
+            runs.into_par_iter().with_max_len(1).try_for_each_with(tx.clone(), |tx, r| process_run(tx, r, true, false))
         };
         let ns_bread_ref = &ns_bread;
         let made = (|| -> Result<()> {

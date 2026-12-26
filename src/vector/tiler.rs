@@ -587,38 +587,109 @@ pub fn group<P: PropsLookup + ?Sized>(pieces: Vec<Piece>, props: &P) -> Tiled {
 
 /// Same as [`group`], returning the already-sorted `Vec` of tiles without building an intermediate
 /// `BTreeMap`.
-pub fn group_vec<P: PropsLookup + ?Sized>(mut pieces: Vec<Piece>, props: &P) -> (Vec<(TileKey, Vec<TileFeature>)>, Vec<Props>) {
+pub fn group_vec<P: PropsLookup + ?Sized>(pieces: Vec<Piece>, props: &P) -> (Vec<(TileKey, Vec<TileFeature>)>, Vec<Props>) {
+    group_vec_with_order(pieces, props, false, true)
+}
+
+/// Same as [`group_vec`], skipping the sort when `already_sorted` is true (pieces are already
+/// sorted by [`TileKey`]) and optionally running sequentially when called inside an outer parallel
+/// loop.
+pub fn group_vec_with_order<P: PropsLookup + ?Sized>(mut pieces: Vec<Piece>, props: &P, already_sorted: bool, parallel: bool) -> (Vec<(TileKey, Vec<TileFeature>)>, Vec<Props>) {
+    use std::hash::Hash;
+
     // Properties as written at each Norder (each attribute from its own zoom), one entry per
-    // distinct set. Above the zoom where the last attribute starts, the set no longer changes.
-    let mut table: Vec<Props> = vec![];
-    let mut ids: FastMap<Props, u32> = FastMap::default();
-    let mut full: FastMap<u32, Props> = FastMap::default();
-    let mut at: FastMap<(u32, u8), u32> = FastMap::default();
+    // distinct set. Collect unique (orig_id, zoom) pairs in first-seen order so we can decode and
+    // hash them in parallel, then deduplicate into `table` without cloning `Props` into a map key.
+    let mut pair_to_tmp: FastMap<(u32, u8), u32> = FastMap::with_capacity_and_hasher(pieces.len().min(1 << 18), Default::default());
+    let mut unique_pairs: Vec<(u32, u8)> = Vec::with_capacity(pieces.len().min(1 << 18));
     for (key, f) in pieces.iter_mut() {
-        let orig = f.props;
-        if let Some(&id) = at.get(&(orig, key.0)) {
-            f.props = id;
-            continue;
-        }
-        let p = full.entry(orig).or_insert_with(|| props.get_props(orig));
-        let z = key.0.min(p.last_change());
-        let id = *at.entry((orig, z)).or_insert_with(|| {
-            let q = p.at(z);
-            if let Some(&existing) = ids.get(&q) {
-                existing
-            } else {
-                let id = table.len() as u32;
-                ids.insert(q.clone(), id);
-                table.push(q);
-                id
-            }
+        let pair = (f.props, key.0);
+        let tmp = *pair_to_tmp.entry(pair).or_insert_with(|| {
+            let idx = unique_pairs.len() as u32;
+            unique_pairs.push(pair);
+            idx
         });
-        if z != key.0 {
-            at.insert((orig, key.0), id);
-        }
-        f.props = id;
+        f.props = tmp;
     }
-    pieces.par_sort_by_key(|(key, _)| *key);
+    drop(pair_to_tmp);
+
+    let hash_props = |p: &Props| -> u64 {
+        let mut h = FastHasher::default();
+        p.hash(&mut h);
+        let mut v = h.finish();
+        v ^= v >> 33;
+        v = v.wrapping_mul(0xff51afd7ed558ccd);
+        v ^ (v >> 33)
+    };
+
+    let decoded: Vec<(Props, u64)> = if parallel && unique_pairs.len() >= 4096 {
+        unique_pairs
+            .par_iter()
+            .map(|&(orig, z)| {
+                let q = props.get_props_at(orig, z);
+                let h = hash_props(&q);
+                (q, h)
+            })
+            .collect()
+    } else {
+        unique_pairs
+            .iter()
+            .map(|&(orig, z)| {
+                let q = props.get_props_at(orig, z);
+                let h = hash_props(&q);
+                (q, h)
+            })
+            .collect()
+    };
+    drop(unique_pairs);
+
+    // Open-addressed dedup table indexed directly into `table` (zero `Props` clones).
+    const EMPTY: u32 = u32::MAX;
+    let init_cap = ((decoded.len() * 10 / 7).next_power_of_two()).max(64);
+    let mut slots = vec![EMPTY; init_cap];
+    let mask = init_cap - 1;
+    let mut table: Vec<Props> = Vec::with_capacity(decoded.len().min(65536));
+    let mut hashes: Vec<u64> = Vec::with_capacity(decoded.len().min(65536));
+    let mut remap: Vec<u32> = Vec::with_capacity(decoded.len());
+    for (q, h) in decoded {
+        let mut pos = (h as usize) & mask;
+        let id = loop {
+            let cur = slots[pos];
+            if cur == EMPTY {
+                let id = table.len() as u32;
+                table.push(q);
+                hashes.push(h);
+                slots[pos] = id;
+                break id;
+            }
+            if hashes[cur as usize] == h && table[cur as usize] == q {
+                break cur;
+            }
+            pos = (pos + 1) & mask;
+        };
+        remap.push(id);
+    }
+    drop(slots);
+    drop(hashes);
+
+    if parallel && pieces.len() >= 16384 {
+        pieces.par_iter_mut().for_each(|(_, f)| {
+            f.props = remap[f.props as usize];
+        });
+    } else {
+        for (_, f) in pieces.iter_mut() {
+            f.props = remap[f.props as usize];
+        }
+    }
+    drop(remap);
+
+    if !already_sorted {
+        if parallel {
+            pieces.par_sort_by_key(|(key, _)| *key);
+        } else {
+            pieces.sort_by_key(|(key, _)| *key);
+        }
+    }
     let mut groups: Vec<(TileKey, Vec<TileFeature>)> = vec![];
     for (key, f) in pieces {
         match groups.last_mut() {
@@ -626,7 +697,13 @@ pub fn group_vec<P: PropsLookup + ?Sized>(mut pieces: Vec<Piece>, props: &P) -> 
             _ => groups.push((key, vec![f])),
         }
     }
-    groups.par_iter_mut().for_each(|(_, fs)| *fs = merge(std::mem::take(fs)));
+    if parallel && groups.len() > 1 {
+        groups.par_iter_mut().for_each(|(_, fs)| *fs = merge(std::mem::take(fs)));
+    } else {
+        for (_, fs) in &mut groups {
+            *fs = merge(std::mem::take(fs));
+        }
+    }
     (groups, table)
 }
 
