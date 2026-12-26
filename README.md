@@ -5,7 +5,7 @@
 Vector tiles are made not only from **OpenStreetMap** but also from **[Overture Maps](https://overturemaps.org/)**: the same `protomaps` basemap schema draws either one, and the `overture` schema keeps every column of Overture's own types.
 
 - **Vector (MLT)**: OpenStreetMap `.osm.pbf`, Overture Maps GeoParquet, and GeoJSON / GeoJSONSeq → MLT + gzip PMTiles (`shortbread`, `openmaptiles`, `protomaps`, `equaltiles`, `overture`)
-- **Imagery**: Geographic / planetographic and projected Equirectangular GeoTIFFs (single file or mosaic; U8 / U16 / Float32 RGB) on any `ReferenceBody` → PNG / WebP / JPEG PMTiles
+- **Imagery**: Geographic / planetographic and projected Equirectangular GeoTIFFs (single file or mosaic; U8 / U16 / Float32 gray or RGB with opacity, internal masks, palettes, YCbCr JPEG, bands stored together or apart) on any `ReferenceBody` → PNG / WebP / JPEG PMTiles
 - **DEM**: Single-band GeoTIFFs on any `ReferenceBody` → **[Mapterhorn](https://mapterhorn.com/)-compatible Terrain-RGB lossless WebP (Terrarium, 512×512 default)** PMTiles (PNG and Mapbox Terrain-RGB also supported)
 
 | Earth (NASA Blue Marble 500m, WebP) | Moon (NASA LRO LROC WAC 400m, WebP) | Mars (ESA/DLR HRSC Color, WebP) |
@@ -301,7 +301,7 @@ cargo bench --bench pipeline   # micro-benchmarks for projection, clipping, MLT,
 - Label grids that span tiles (labels near tile edges are ranked per tile, within the tile's buffer).
 - An area covering an entire face with no rings passing through that face.
 - Unbounded extracts whose coastlines end inside the data box (extract with `osmium extract --set-bounds` so coastlines are clipped cleanly).
-- Projected CRS GeoTIFFs other than Equirectangular and EPSG:3857 (e.g. Polar Stereographic, UTM) and rotated ones, which are refused; palettes, band-interleaved and YCbCr JPEG GeoTIFFs, also refused; internal masks, which are ignored; remote HTTP range COG reading, and bounded-memory streaming for DEM.
+- Projected CRS GeoTIFFs other than Equirectangular and EPSG:3857 (e.g. Polar Stereographic, UTM) and rotated ones, which are refused; LERC and LZMA compression; internal masks of DEMs, which are ignored; remote HTTP range COG reading, and bounded-memory streaming for DEM.
 - Shortbread TODO items also omitted by Planetiler's profile (z-order, disputed boundaries from relations).
 
 </details>

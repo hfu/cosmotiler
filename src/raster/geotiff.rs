@@ -4,16 +4,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use tiff::ColorType;
 use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
 use crate::core::body::{self, CustomBody, ReferenceBody};
 use crate::core::projection::{TileProjection, WebMercator};
+use crate::raster::bands::{Bands, Tiff, TiffFile, read_mask};
 use crate::raster::grid::{
     DemGrid, GeoTransform, GridCrs, ImagerySource, LonLatBounds, Resampling, RgbaGrid,
     WEB_MERCATOR_HALF_WORLD, lon_lat_to_mercator_m, mercator_m_to_lon_lat, precompute_mercator_col_row,
@@ -498,8 +500,8 @@ pub fn read_imagery_geotiff_for_zoom_on(
     fallback_body: &dyn ReferenceBody,
     target: Option<OverviewTarget>,
 ) -> Result<RgbaGrid> {
-    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut dec = Decoder::new(BufReader::new(f))?.with_limits(Limits::unlimited());
+    let tiff = Tiff::open(path)?;
+    let mut dec = tiff.decoder(0)?;
     let (base_w, base_h) = dec.dimensions()?;
     let (base_tf, crs) = read_geotransform(&mut dec, base_w as usize, base_h as usize, fallback_body)?;
     let nodata_f32 = read_nodata(&mut dec);
@@ -510,7 +512,12 @@ pub fn read_imagery_geotiff_for_zoom_on(
             None
         }
     });
-    let (_ifd, w, h, transform) = select_overview_ifd(&mut dec, base_w as usize, base_h as usize, base_tf, crs, target)?;
+    let (ifd, w, h, transform) = select_overview_ifd(&mut dec, base_w as usize, base_h as usize, base_tf, crs, target)?;
+    if !tiff.bands(ifd, &mut dec)?.is_plain() || tiff.mask_of(ifd, w, h)?.is_some() {
+        drop(dec);
+        let src = TiledGeoTiff::open_for_zoom_on(path, fallback_body, 0, target)?;
+        return Ok(RgbaGrid::new_with_crs(w, h, transform, crs, src.read_all()?));
+    }
     let color = dec.colortype()?;
     let img = dec.read_image()?;
     let n = w * h;
@@ -576,7 +583,10 @@ impl ChunkLru {
 /// with single-flight chunk deduplication, per-tile lock-free chunk fetching, file-wide Float32
 /// scaling, and optional local COG overview IFD selection.
 pub struct TiledGeoTiff {
-    path: PathBuf,
+    tiff: Tiff,
+    bands: Bands,
+    /// The image in the file that says which pixels are to be drawn.
+    mask: Option<usize>,
     ifd_index: usize,
     pub width: usize,
     pub height: usize,
@@ -592,7 +602,8 @@ pub struct TiledGeoTiff {
     f32_scale: Option<f32>,
     cache: Mutex<ChunkLru>,
     inflight: Mutex<HashMap<u32, Arc<(Mutex<bool>, Condvar)>>>,
-    decoders: Mutex<Vec<Decoder<BufReader<File>>>>,
+    decoders: Mutex<Vec<Decoder<TiffFile>>>,
+    mask_decoders: Mutex<Vec<Decoder<TiffFile>>>,
     error: Mutex<Option<String>>,
 }
 
@@ -610,8 +621,8 @@ impl TiledGeoTiff {
         cache_bytes: usize,
         target: Option<OverviewTarget>,
     ) -> Result<Self> {
-        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut dec = Decoder::new(BufReader::new(f))?.with_limits(Limits::unlimited());
+        let tiff = Tiff::open(path)?;
+        let mut dec = tiff.decoder(0)?;
         let (base_w, base_h) = dec.dimensions()?;
         let (base_tf, crs) = read_geotransform(&mut dec, base_w as usize, base_h as usize, fallback_body)?;
         let nodata_f32 = read_nodata(&mut dec);
@@ -623,6 +634,8 @@ impl TiledGeoTiff {
             }
         });
         let (ifd_index, w, h, transform) = select_overview_ifd(&mut dec, base_w as usize, base_h as usize, base_tf, crs, target)?;
+        let bands = tiff.bands(ifd_index, &mut dec)?;
+        let mask = tiff.mask_of(ifd_index, w, h)?;
         let color = dec.colortype()?;
         let (cw, ch) = dec.chunk_dimensions();
         let chunk_w = (cw as usize).max(1);
@@ -632,13 +645,10 @@ impl TiledGeoTiff {
 
         // Determine a single consistent Float32 scale across the whole file so dark chunks of a
         // 0..255 Float32 image are never scaled differently from bright chunks.
-        let is_float = matches!(
-            color,
-            ColorType::Gray(32) | ColorType::RGB(32) | ColorType::RGBA(32) | ColorType::GrayA(32)
-        );
+        let is_float = color.bit_depth() == 32;
         let mut f32_scale = None;
         if is_float {
-            let total_chunks = (chunks_x * chunks_y) as u32;
+            let total_chunks = (chunks_x * chunks_y * bands.planes()) as u32;
             let sample_step = (total_chunks / 8).max(1);
             let mut max_v = 0.0f32;
             let mut any_valid = false;
@@ -668,7 +678,9 @@ impl TiledGeoTiff {
         }
 
         Ok(Self {
-            path: path.to_path_buf(),
+            tiff,
+            bands,
+            mask,
             ifd_index,
             width: w,
             height: h,
@@ -685,6 +697,7 @@ impl TiledGeoTiff {
             cache: Mutex::new(ChunkLru::new(cache_bytes)),
             inflight: Mutex::new(HashMap::new()),
             decoders: Mutex::new(vec![dec]),
+            mask_decoders: Mutex::new(vec![]),
             error: Mutex::new(None),
         })
     }
@@ -737,7 +750,7 @@ impl TiledGeoTiff {
                     Some(chunk)
                 }
                 Err(e) => {
-                    self.record_error(format!("{}: chunk {chunk_idx}: {e:#}", self.path.display()));
+                    self.record_error(format!("{}: chunk {chunk_idx}: {e:#}", self.tiff.path().display()));
                     None
                 }
             };
@@ -752,27 +765,48 @@ impl TiledGeoTiff {
     }
 
     fn decode_chunk_uncached(&self, chunk_idx: u32) -> Result<Arc<CachedChunk>> {
-        let mut dec = match self.decoders.lock().unwrap().pop() {
-            Some(d) => d,
-            None => {
-                let f = File::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
-                let mut d = Decoder::new(BufReader::new(f))?.with_limits(Limits::unlimited());
-                if self.ifd_index > 0 {
-                    d.seek_to_image(self.ifd_index)?;
-                }
-                d
-            }
-        };
+        let idle = self.decoders.lock().unwrap().pop();
+        let mut dec = idle.map_or_else(|| self.tiff.decoder(self.ifd_index), Ok)?;
         let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
-        let decoded = dec.read_chunk(chunk_idx);
+        let n = (dw as usize) * (dh as usize);
+        let decoded = self.bands.read_chunk(&mut dec, chunk_idx, (self.chunks_x * self.chunks_y) as u32, n);
         self.decoders.lock().unwrap().push(dec);
         let decoded = decoded.with_context(|| format!("decoding chunk {chunk_idx}"))?;
-        let n = (dw as usize) * (dh as usize);
-        let rgba = decoding_result_to_rgba(self.color, decoded, n, self.nodata_u8, self.nodata_f32, self.f32_scale)?;
+        let (color, decoded) = self.bands.to_colour(self.color, decoded, dw as usize, n, self.nodata_f32)?;
+        let mut rgba = decoding_result_to_rgba(color, decoded, n, self.nodata_u8, self.nodata_f32, self.f32_scale)?;
+        if let Some(mask) = self.mask {
+            let idle = self.mask_decoders.lock().unwrap().pop();
+            let mut dec = idle.map_or_else(|| self.tiff.decoder(mask), Ok)?;
+            let (x, y) = (chunk_idx as usize % self.chunks_x * self.chunk_w, chunk_idx as usize / self.chunks_x * self.chunk_h);
+            let drawn = read_mask(&mut dec, x, y, dw as usize, dh as usize);
+            self.mask_decoders.lock().unwrap().push(dec);
+            for (px, drawn) in rgba.chunks_exact_mut(4).zip(drawn.with_context(|| format!("decoding the mask of chunk {chunk_idx}"))?) {
+                if !drawn {
+                    px[3] = 0;
+                }
+            }
+        }
         Ok(Arc::new(CachedChunk {
             width: dw as usize,
             data: Arc::from(rgba),
         }))
+    }
+
+    /// The whole image as RGBA8, its chunks decoded in parallel and not kept.
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; self.width * self.height * 4];
+        let row_bytes = self.width * 4;
+        out.par_chunks_mut(row_bytes * self.chunk_h).enumerate().try_for_each(|(cy, rows)| {
+            for cx in 0..self.chunks_x {
+                let chunk = self.decode_chunk_uncached((cy * self.chunks_x + cx) as u32)?;
+                let w = chunk.width * 4;
+                for (row, line) in rows.chunks_exact_mut(row_bytes).zip(chunk.data.chunks_exact(w)) {
+                    row[cx * self.chunk_w * 4..][..w].copy_from_slice(line);
+                }
+            }
+            anyhow::Ok(())
+        })?;
+        Ok(out)
     }
 
     fn pixel(&self, c: isize, r: isize, wrap_x: bool) -> Option<[u8; 4]> {
