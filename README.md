@@ -193,6 +193,8 @@ cargo build --release
 ./target/release/cosmotiler imagery earth_*.tif out/earth.pmtiles [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--min-zoom 0] [--max-zoom 6] [--format webp|png|jpg] [--quality 85] [--webp-method 4] [--lossless] [--center lon,lat[,zoom]] [--spill-memory 512M]
 ./target/release/cosmotiler imagery WAC_HAPKE_3BAND_*.TIF out/moon.pmtiles --min-zoom 0 --max-zoom 6 --format webp
 ./target/release/cosmotiler imagery hrsc_globalmosaic.rgb.tif out/mars.pmtiles --min-zoom 0 --max-zoom 6 --format webp
+# What this build of imagery can do (options and their ranges, formats, resampling, inputs) as JSON, for programs that call it
+./target/release/cosmotiler imagery --capabilities-json
 # EqualTiles (experimental): HEALPix cut by authalic latitude on WGS84 (a directory of faces and index.json)
 ./target/release/cosmotiler imagery earth_*.tif out/earth-a --projection healpix --min-zoom 0 --max-zoom 6 --format webp
 
@@ -299,7 +301,7 @@ cargo bench --bench pipeline   # micro-benchmarks for projection, clipping, MLT,
 - Label grids that span tiles (labels near tile edges are ranked per tile, within the tile's buffer).
 - An area covering an entire face with no rings passing through that face.
 - Unbounded extracts whose coastlines end inside the data box (extract with `osmium extract --set-bounds` so coastlines are clipped cleanly).
-- Projected CRS GeoTIFFs other than Equirectangular and EPSG:3857 (e.g. Polar Stereographic, UTM), remote HTTP range COG reading, and bounded-memory streaming for DEM.
+- Projected CRS GeoTIFFs other than Equirectangular and EPSG:3857 (e.g. Polar Stereographic, UTM) and rotated ones, which are refused; palettes, band-interleaved and YCbCr JPEG GeoTIFFs, also refused; internal masks, which are ignored; remote HTTP range COG reading, and bounded-memory streaming for DEM.
 - Shortbread TODO items also omitted by Planetiler's profile (z-order, disputed boundaries from relations).
 
 </details>

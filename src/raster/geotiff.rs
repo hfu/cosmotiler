@@ -34,6 +34,9 @@ fn read_raw_geotransform<R: std::io::Read + std::io::Seek>(dec: &mut Decoder<R>)
         }
     }
     if let Ok(m) = dec.get_tag_f64_vec(Tag::ModelTransformationTag) {
+        if m.len() >= 16 && (m[1] != 0.0 || m[4] != 0.0) {
+            bail!("rotated or sheared GeoTIFFs are not supported: warp it to a north-up raster first (gdalwarp)");
+        }
         if m.len() >= 16 && m[0] != 0.0 && m[5] != 0.0 {
             return Ok(GeoTransform {
                 origin_lon: m[3],
@@ -69,6 +72,7 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
         let mut model_type: Option<u16> = None;
         let mut projected_cs: Option<u16> = None;
         let mut coord_trans: Option<u16> = None;
+        let mut pixel_is_point = false;
         let mut semi_major: Option<f64> = None;
         let mut semi_minor: Option<f64> = None;
         let mut inv_flattening: Option<f64> = None;
@@ -94,6 +98,7 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                 let (key_id, loc, _cnt, val) = (keys[base], keys[base + 1], keys[base + 2], keys[base + 3]);
                 match key_id {
                     1024 if loc == 0 => model_type = Some(val),   // GTModelTypeGeoKey
+                    1025 if loc == 0 => pixel_is_point = val == 2, // GTRasterTypeGeoKey
                     3072 if loc == 0 => projected_cs = Some(val), // ProjectedCSTypeGeoKey
                     3075 if loc == 0 => coord_trans = Some(val),  // ProjCoordTransGeoKey
                     2057 => if let Some(v) = get_double(loc, val) { semi_major = Some(v); }, // GeogSemiMajorAxisGeoKey
@@ -106,6 +111,12 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                     _ => {}
                 }
             }
+        }
+
+        // RasterPixelIsPoint: the tie point is the centre of its pixel, not its corner.
+        if pixel_is_point {
+            tf.origin_lon -= tf.pixel_lon * 0.5;
+            tf.origin_lat -= tf.pixel_lat * 0.5;
         }
 
         // GTModelTypeGeoKey == 1 (ModelTypeProjected)
@@ -160,7 +171,10 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                     Some(other) => {
                         bail!("unsupported projected GeoTIFF coordinate transform code {other} (supported: geographic, EPSG:3857, or CT_Equirectangular=17)");
                     }
-                    None => {}
+                    None => {
+                        let code = projected_cs.map_or("unknown".to_string(), |c| format!("EPSG:{c}"));
+                        bail!("unsupported projected GeoTIFF CRS {code} (supported: geographic, EPSG:3857, or CT_Equirectangular=17): warp it to EPSG:3857 or EPSG:4326 first (gdalwarp)");
+                    }
                 }
             }
         }
@@ -361,6 +375,8 @@ fn decoding_result_to_rgba(
     };
     let f32_to_u8 = |x: f32, scale: f32| -> u8 { (x * scale).clamp(0.0, 255.0).round() as u8 };
     let to_u8 = |v: u16| (v >> 8) as u8;
+    // As for 8 bits, a pixel is missing when all its bands are the nodata value.
+    let u16_alpha = |c: &[u16]| if nodata_f32.is_some_and(|nd| c.iter().all(|&v| v as f32 == nd)) { 0 } else { 255 };
     match (color, img) {
         (ColorType::RGBA(8), DecodingResult::U8(v)) => rgba = v,
         (ColorType::RGB(8), DecodingResult::U8(v)) => {
@@ -399,13 +415,13 @@ fn decoding_result_to_rgba(
         }
         (ColorType::RGB(16), DecodingResult::U16(v)) => {
             for c in v.chunks_exact(3) {
-                rgba.extend_from_slice(&[to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), 255]);
+                rgba.extend_from_slice(&[to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), u16_alpha(c)]);
             }
         }
         (ColorType::Gray(16), DecodingResult::U16(v)) => {
             for g in v {
                 let b = to_u8(g);
-                rgba.extend_from_slice(&[b, b, b, 255]);
+                rgba.extend_from_slice(&[b, b, b, u16_alpha(&[g])]);
             }
         }
         (_, DecodingResult::F32(v)) if v.len() == n * 3 => {

@@ -28,6 +28,7 @@ use cosmotiler::vector::tiler::{self, TileFeature, TileGeom};
 use rayon::prelude::*;
 
 mod geojson_passthrough;
+mod imagery_options;
 
 // glibc's malloc kept gigabytes of freed memory in its per-thread arenas after the read.
 #[global_allocator]
@@ -117,8 +118,9 @@ fn main() -> Result<()> {
             eprintln!(
                 "usage:\n  \
                  cosmotiler [vector] <in.osm.pbf|in.geojson|in.geojsonl|overture_dir|overture:RELEASE> <out.pmtiles|out.equat|out_dir> [--schema shortbread|openmaptiles|protomaps|equaltiles|overture] [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--min-zoom 4] [--max-zoom 14 (up to 16)] [--layer LAYER] [--kind KIND] [--geojson-passthrough] [--attribution TEXT] [--cache DIR] [--natural-earth DIR|FILE.gpkg[.zip]|none] [--landcover FILE.gpkg|none] [--qrank qrank.csv.gz|none] [--bounds W,S,E,N] [--water-polygons water_polygons.parquet|none] [--lake-centerlines lake_centerline.parquet|none] [--download] [--sources DIR] [--spill-memory SIZE] [--mlt-profile fast|web] [--profile]\n  \
-                 cosmotiler imagery <in1.tif> [in2.tif ...] <out.pmtiles|out_dir> [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--body wgs84|grs80|earth|moon|mars] [--min-zoom 0] [--max-zoom 4] [--format png|webp|jpg] [--tile-size 256] [--resampling bilinear|nearest] [--attribution TEXT] [--cache DIR]\n  \
-                 cosmotiler dem <in1.tif> [in2.tif ...] <out.pmtiles|out_dir> [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--body wgs84|grs80|earth|moon|mars] [--min-zoom 0] [--max-zoom 4] [--encoding terrarium|mapbox] [--format webp|png] [--tile-size 512] [--resampling bilinear|nearest] [--attribution TEXT] [--cache DIR]"
+                 {}\n  \
+                 cosmotiler dem <in1.tif> [in2.tif ...] <out.pmtiles|out_dir> [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--body wgs84|grs80|earth|moon|mars] [--min-zoom 0] [--max-zoom 4] [--encoding terrarium|mapbox] [--format webp|png] [--tile-size 512] [--resampling bilinear|nearest] [--attribution TEXT] [--cache DIR]",
+                imagery_options::USAGE
             );
             Ok(())
         }
@@ -245,6 +247,7 @@ fn run_vector(args: &[String]) -> Result<()> {
                 };
                 i += 1;
             }
+            a if a.starts_with("--") => bail!("unknown option {a}"),
             a => pos.push(a.to_string()),
         }
         i += 1;
@@ -952,7 +955,23 @@ fn parse_body(s: &str) -> Result<&'static dyn ReferenceBody> {
     })
 }
 
+/// Zooms and tile sizes the raster tiler can make: a tile is halved to make the zoom below.
+fn check_tiling(opts: &RasterOptions) -> Result<()> {
+    use imagery_options::{TILE_SIZES, ZOOMS};
+    if !ZOOMS.contains(&opts.min_order) || !ZOOMS.contains(&opts.max_order) {
+        bail!("--min-zoom and --max-zoom go from {} to {}", ZOOMS.start(), ZOOMS.end());
+    }
+    if !TILE_SIZES.contains(&opts.tile_size) || opts.tile_size % 2 != 0 {
+        bail!("--tile-size {} must be an even number from {} to {}", opts.tile_size, TILE_SIZES.start(), TILE_SIZES.end());
+    }
+    Ok(())
+}
+
 fn run_imagery(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--capabilities-json") {
+        println!("{:#}", imagery_options::capabilities());
+        return Ok(());
+    }
     let mut pos = vec![];
     let mut opts = RasterOptions::default();
     let mut format = ImageFormat::Png;
@@ -964,6 +983,7 @@ fn run_imagery(args: &[String]) -> Result<()> {
     let mut cache = default_cache()?;
     let mut i = 0;
     while i < args.len() {
+        imagery_options::check(&args[i])?;
         match args[i].as_str() {
             "--min-order" | "--min-zoom" => { opts.min_order = args.get(i + 1).context("--min-zoom N")?.parse()?; i += 1; }
             "--max-order" | "--max-zoom" => { opts.max_order = args.get(i + 1).context("--max-zoom N")?.parse()?; i += 1; }
@@ -1003,13 +1023,15 @@ fn run_imagery(args: &[String]) -> Result<()> {
             "--center" => { opts.center = Some(parse_center(args.get(i + 1).context("--center lon,lat[,zoom]")?)?); i += 1; }
             "--spill-memory" => { spill_memory = Some(cosmotiler::vector::spill::parse_size(args.get(i + 1).context("--spill-memory SIZE (e.g. 512M)")?)?); i += 1; }
             "--cache" => { cache = PathBuf::from(args.get(i + 1).context("--cache DIR")?); i += 1; }
+            a if a.starts_with("--") => bail!("unknown option {a}"),
             a => pos.push(a.to_string()),
         }
         i += 1;
     }
     if pos.len() < 2 {
-        bail!("usage: cosmotiler imagery <in1.tif> [in2.tif ...] <out.pmtiles|out_dir> [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--body wgs84|grs80|earth|moon|mars] [--min-zoom 0] [--max-zoom 4] [--format png|webp|jpg] [--quality 85] [--webp-method 4] [--lossless] [--tile-size 256] [--resampling bilinear|nearest] [--center lon,lat[,zoom]] [--spill-memory SIZE] [--attribution TEXT] [--cache DIR]")
+        bail!("usage: {}", imagery_options::USAGE)
     }
+    check_tiling(&opts)?;
     if opts.min_order > opts.max_order {
         bail!("--min-zoom {} is above --max-zoom {}", opts.min_order, opts.max_order);
     }
@@ -1154,6 +1176,7 @@ fn run_dem(args: &[String]) -> Result<()> {
             "--attribution" => { opts.attribution = args.get(i + 1).context("--attribution TEXT")?.clone(); i += 1; }
             "--center" => { opts.center = Some(parse_center(args.get(i + 1).context("--center lon,lat[,zoom]")?)?); i += 1; }
             "--cache" => { cache = PathBuf::from(args.get(i + 1).context("--cache DIR")?); i += 1; }
+            a if a.starts_with("--") => bail!("unknown option {a}"),
             a => pos.push(a.to_string()),
         }
         i += 1;
@@ -1161,6 +1184,7 @@ fn run_dem(args: &[String]) -> Result<()> {
     if pos.len() < 2 {
         bail!("usage: cosmotiler dem <in1.tif> [in2.tif ...] <out.pmtiles|out_dir> [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--body wgs84|grs80|earth|moon|mars] [--min-zoom 0] [--max-zoom 4] [--encoding terrarium|mapbox] [--format webp|png] [--tile-size 512] [--resampling bilinear|nearest] [--center lon,lat[,zoom]] [--attribution TEXT] [--cache DIR]")
     }
+    check_tiling(&opts)?;
     if opts.min_order > opts.max_order {
         bail!("--min-zoom {} is above --max-zoom {}", opts.min_order, opts.max_order);
     }

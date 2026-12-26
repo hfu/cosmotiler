@@ -10,9 +10,10 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use pmtiles::{Compression, PmTilesStreamWriter, PmTilesWriter, TileCoord, TileId, TileType};
+use pmtiles::{CallerKey, Compression, PmTilesStreamWriter, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
+use twox_hash::XxHash3_128;
 
 mod equat;
 
@@ -549,7 +550,7 @@ impl FaceWriters {
         self.open.values().map(|s| s.dedup_hits).sum()
     }
 
-    fn create(&self, face: u8) -> Result<PmTilesStreamWriter<BufWriter<File>>> {
+    fn create(&self, face: u8) -> Result<PmTilesStreamWriter<BufWriter<File>, CallerKey<u128>>> {
         let (min, max) = (self.spec.min_order, self.spec.max_order);
         let path = self.dir.join(self.file_name(face));
         let mut writer = PmTilesWriter::new(self.spec.kind.tile_type())
@@ -579,7 +580,7 @@ impl FaceWriters {
         if self.spec.kind.compression() != Compression::None {
             writer = writer.precompressed(self.spec.kind.compression());
         }
-        Ok(writer.create(BufWriter::with_capacity(4 << 20, File::create(path)?))?)
+        Ok(writer.dedup_by_key().create(BufWriter::with_capacity(4 << 20, File::create(path)?))?)
     }
 
     pub fn finish(mut self) -> Result<Vec<FaceSummary>> {
@@ -596,11 +597,16 @@ impl FaceWriters {
                 // Safety: our own scratch file, complete and not changed while mapped.
                 let map = unsafe { memmap2::Mmap::map(&File::open(&path)?)? };
                 s.chunks.par_iter_mut().for_each(|c| c.sort_unstable_by_key(|e| e.id));
+                let apart = uniform_last_zoom(&s.chunks, &map)?;
                 let mut w = self.create(face)?;
+                let mut add = |e: TileEntry| -> Result<()> {
+                    let data = &map[e.off()..e.off() + e.len()];
+                    let key = (Some(e.id) != apart).then(|| XxHash3_128::oneshot(data));
+                    Ok(w.add_tile(TileCoord::from(TileId::new(e.id)?), data, key)?)
+                };
                 if s.chunks.len() == 1 {
                     for &e in &s.chunks[0] {
-                        let coord = TileCoord::from(TileId::new(e.id)?);
-                        w.add_tile(coord, &map[e.off()..e.off() + e.len()])?;
+                        add(e)?;
                     }
                 } else if s.chunks.len() > 1 {
                     use std::cmp::Reverse;
@@ -621,8 +627,7 @@ impl FaceWriters {
                             // Free each chunk as soon as it is drained.
                             s.chunks[ci] = Vec::new();
                         }
-                        let coord = TileCoord::from(TileId::new(e.id)?);
-                        w.add_tile(coord, &map[e.off()..e.off() + e.len()])?;
+                        add(e)?;
                     }
                 }
                 w.finalize()?;
@@ -637,6 +642,29 @@ impl FaceWriters {
             .collect::<Result<_>>()?;
         Ok(out)
     }
+}
+
+/// The first tile of the last zoom, if every tile of that zoom is the same and there are lower
+/// zooms. Such tiles may join the run of the zoom below, which the PMTiles specification allows
+/// but `go-pmtiles verify` (1.30) does not: it takes the zoom of the last entry's first tile for
+/// the archive's highest. Written without a key that tile starts an entry of its own, at the cost
+/// of storing its bytes once more.
+fn uniform_last_zoom(chunks: &[Vec<TileEntry>], data: &[u8]) -> Result<Option<u64>> {
+    let Some(last) = chunks.iter().filter_map(|c| c.last()).max_by_key(|e| e.id) else { return Ok(None) };
+    let zoom = TileCoord::from(TileId::new(last.id)?).z();
+    let start = FaceWriters::tile_id(zoom, 0, 0)?;
+    let bytes = |e: &TileEntry| &data[e.off()..e.off() + e.len()];
+    let (mut first, mut lower) = (u64::MAX, false);
+    for c in chunks {
+        let at = c.partition_point(|e| e.id < start);
+        lower |= at > 0;
+        let same = |e: &TileEntry| e.off_len == last.off_len || bytes(e) == bytes(last);
+        if !c[at..].iter().all(same) {
+            return Ok(None);
+        }
+        first = first.min(c.get(at).map_or(u64::MAX, |e| e.id));
+    }
+    Ok(lower.then_some(first))
 }
 
 /// Work around `pmtiles 0.28` leaving `leaf_directories_offset = 0` when there are no leaf
