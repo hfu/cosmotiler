@@ -556,6 +556,7 @@ impl FaceWriters {
         let mut writer = PmTilesWriter::new(self.spec.kind.tile_type())
             .min_zoom(min)
             .max_zoom(max)
+            .center_zoom(min)
             .metadata(self.metadata(face).to_string());
         if self.xyz.is_some() {
             let mut default_cz = min;

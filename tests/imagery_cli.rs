@@ -214,3 +214,19 @@ fn the_last_zoom_of_uniform_tiles_starts_an_entry() {
         assert_eq!((u64_at(&b, 72), u64_at(&b, 80)), (first(max + 1) - first(min), e.len() as u64));
     }
 }
+
+/// The zoom an archive opens at is one it has, for the faces of EqualTiles too.
+#[test]
+fn center_zoom_of_a_face_is_within_its_zooms() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, out) = (dir.path().join("a.tif"), dir.path().join("a"));
+    tif(&a, (32, 32), 1.0, (10.0, 40.0), &[(1024, 2), (1025, 1), (2048, 4326)]);
+    let o = imagery(&[a.to_str().unwrap(), out.to_str().unwrap(), "--projection", "healpix", "--min-zoom", "2", "--max-zoom", "3", "--cache", dir.path().to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut faces = 0;
+    for f in std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "pmtiles")) {
+        assert_eq!(std::fs::read(&f).unwrap()[118], 2, "{}", f.display());
+        faces += 1;
+    }
+    assert!(faces > 0);
+}
