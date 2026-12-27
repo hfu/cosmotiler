@@ -166,6 +166,25 @@ pub trait ImagerySource: Send + Sync {
         }
         if any { Some(rgba) } else { None }
     }
+    /// Render a single north-up tile from precomputed per-pixel `(lon, lat)` coordinates (row-major,
+    /// `size * size` entries) and their conservative geographic `tile_bounds`.
+    /// Enables panel pruning and per-tile lock-free chunk fetching for arbitrary projections (e.g. HEALPix).
+    fn render_tile_lon_lats(&self, lon_lats: &[(f64, f64)], tile_bounds: LonLatBounds, size: u32, mode: Resampling) -> Option<Vec<u8>> {
+        let _ = tile_bounds;
+        let sz = size as usize;
+        let mut rgba = vec![0u8; sz * sz * 4];
+        let mut any = false;
+        for (i, &(lon, lat)) in lon_lats.iter().enumerate() {
+            if let Some(p) = self.sample(lon, lat, mode) {
+                if p[3] > 0 {
+                    any = true;
+                }
+                let off = i * 4;
+                rgba[off..off + 4].copy_from_slice(&p);
+            }
+        }
+        if any { Some(rgba) } else { None }
+    }
     /// Return any deferred I/O or decode error recorded during parallel sampling (e.g. corrupt
     /// on-demand GeoTIFF chunks) so builds fail loudly instead of silently writing holes.
     fn check_error(&self) -> anyhow::Result<()> {
@@ -684,6 +703,39 @@ impl ImagerySource for ImageryMosaic {
             }
         }
     }
+    fn render_tile_lon_lats(&self, lon_lats: &[(f64, f64)], tile_bounds: LonLatBounds, size: u32, mode: Resampling) -> Option<Vec<u8>> {
+        let mut cands: Vec<usize> = Vec::new();
+        for (i, (b, _)) in self.grids.iter().enumerate() {
+            if b.overlaps(&tile_bounds) {
+                cands.push(i);
+            }
+        }
+        match cands.as_slice() {
+            [] => None,
+            [only] => self.grids[*only].1.render_tile_lon_lats(lon_lats, tile_bounds, size, mode),
+            many => {
+                let sz = size as usize;
+                let mut rgba = vec![0u8; sz * sz * 4];
+                let mut any = false;
+                for (i, &(lon, lat)) in lon_lats.iter().enumerate() {
+                    for &ci in many {
+                        let (b, g) = &self.grids[ci];
+                        if b.contains(lon, lat) {
+                            if let Some(p) = g.sample(lon, lat, mode) {
+                                if p[3] > 0 {
+                                    any = true;
+                                    let off = i * 4;
+                                    rgba[off..off + 4].copy_from_slice(&p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if any { Some(rgba) } else { None }
+            }
+        }
+    }
 }
 
 /// Multi-tile imagery mosaic backed by arbitrary boxed [`ImagerySource`]s (in-memory or on-demand tiled).
@@ -750,6 +802,46 @@ impl ImagerySource for BoxedImageryMosaic {
                 let mut out: Option<Vec<u8>> = None;
                 for &ci in many {
                     let Some(panel) = self.sources[ci].1.render_tile_mercator(z, ix, iy, size, mode) else {
+                        continue;
+                    };
+                    match &mut out {
+                        None => out = Some(panel),
+                        Some(dst) => {
+                            let mut all_opaque = true;
+                            for (d, s) in dst.chunks_exact_mut(4).zip(panel.chunks_exact(4)) {
+                                if d[3] == 0 {
+                                    if s[3] > 0 {
+                                        d.copy_from_slice(s);
+                                    } else {
+                                        all_opaque = false;
+                                    }
+                                }
+                            }
+                            if all_opaque {
+                                break;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn render_tile_lon_lats(&self, lon_lats: &[(f64, f64)], tile_bounds: LonLatBounds, size: u32, mode: Resampling) -> Option<Vec<u8>> {
+        let mut cands: Vec<usize> = Vec::new();
+        for (i, (b, _)) in self.sources.iter().enumerate() {
+            if b.overlaps(&tile_bounds) {
+                cands.push(i);
+            }
+        }
+        match cands.as_slice() {
+            [] => None,
+            [only] => self.sources[*only].1.render_tile_lon_lats(lon_lats, tile_bounds, size, mode),
+            many => {
+                let mut out: Option<Vec<u8>> = None;
+                for &ci in many {
+                    let Some(panel) = self.sources[ci].1.render_tile_lon_lats(lon_lats, tile_bounds, size, mode) else {
                         continue;
                     };
                     match &mut out {

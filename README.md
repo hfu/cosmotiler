@@ -117,7 +117,7 @@ Same inputs, thread count, memory cap, tile size, resampling (`bilinear`), and o
 
 | Dataset | Cosmotiler | GDAL 3.9.2 + pmtiles | Speedup | Output |
 |---|---|---|---|---|
-| **Earth**: NASA Blue Marble 500 m (3.73 Gpx, 8 GeoTIFFs) | **45.7 s** | 1 min 27 s | **1.90x faster** | 23.6 MB / 79.0 MB |
+| **Earth**: NASA Blue Marble 500 m (3.73 Gpx, 8 GeoTIFFs) | **6.87 s** | 1 min 27 s | **12.6x faster** | 23.6 MB / 79.0 MB |
 | **Earth**: NASA Blue Marble 2 km (14.6 Mpx, 1 GeoTIFF) | **3.39 s** | 38.2 s | **11.3x faster** | 10.7 MB / 63.7 MB |
 | **Moon**: NASA LRO LROC WAC 400 m (291 Mpx, 8 GeoTIFFs) | **3.20 s** | 22.7 s | **7.1x faster** | 35.7 MB / 51.4 MB |
 | **Mars**: ESA/DLR HRSC Global Color (56.9 Mpx, Float32 RGB) | **9.06 s** | 1 min 01 s | **6.7x faster** | 4.5 MB / 39.7 MB |
@@ -127,7 +127,7 @@ Same inputs, thread count, memory cap, tile size, resampling (`bilinear`), and o
 
 | Dataset | Threads / RAM cap | Cosmotiler CPU | GDAL CPU | Peak RSS (Cosmotiler / GDAL) | Tile counts (Cosmotiler / GDAL) |
 |---|---|---|---|---|---|
-| **Earth** (BMNG 500 m, 8 panels, streaming) | 8t / 8 GB | 2 min 58 s | 2 min 24 s | 2.77 GiB / 780 MiB | 5,461 / 5,461 tiles |
+| **Earth** (BMNG 500 m, 8 panels, streaming) | 8t / 8 GB | **46.0 s** | 2 min 24 s | 2.16 GiB / 780 MiB | 5,461 / 5,461 tiles |
 | **Earth** (BMNG 2 km) | 8t / 8 GB | **22.6 s** | 58.0 s | **188 MiB** / 667 MiB | 5,461 / 5,461 tiles |
 | **Moon** (WAC 400 m, 8 panels) | 8t / 8 GB | **20.1 s** | 46.2 s | 1.98 GiB / 765 MiB | 3,109 / 1,595\* tiles |
 | **Mars** (HRSC Float32 RGB) | 8t / 8 GB | **22.2 s** | 59.3 s | 892 MiB / 686 MiB | 5,461 / 5,461 tiles |
@@ -145,6 +145,7 @@ Same three datasets, same 8 threads / 8 GB cap, same `256×256` WebP quality 82 
 
 | Dataset | Faces / Tiles | Time | CPU | Peak RSS | Output |
 |---|---|---|---|---|---|
+| **Earth**: NASA Blue Marble 500 m (3.73 Gpx, 8 GeoTIFFs, streaming) | 12 faces / 16,380 tiles | **51.9 s** | 6 min 19 s | 2.24 GiB | 56.7 MB |
 | **Earth**: NASA Blue Marble 2 km (14.6 Mpx, 1 GeoTIFF) | 12 faces / 16,380 tiles | **28.5 s** | 3 min 32 s | 242 MiB | 22.7 MB |
 | **Moon**: NASA LRO LROC WAC 400 m (291 Mpx, 8 GeoTIFFs) | 12 faces / 15,612 tiles | **15.4 s** | 1 min 44 s | 1.73 GiB | 100 MB |
 | **Mars**: ESA/DLR HRSC Global Color (56.9 Mpx, Float32 RGB) | 12 faces / 16,380 tiles | **12.7 s** | 1 min 28 s | 890 MiB | 10.9 MB |

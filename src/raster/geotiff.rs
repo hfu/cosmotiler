@@ -515,7 +515,7 @@ pub fn read_imagery_geotiff_for_zoom_on(
     let (ifd, w, h, transform) = select_overview_ifd(&mut dec, base_w as usize, base_h as usize, base_tf, crs, target)?;
     if !tiff.bands(ifd, &mut dec)?.is_plain() || tiff.mask_of(ifd, w, h)?.is_some() {
         drop(dec);
-        let src = TiledGeoTiff::open_with(path, fallback_body, 0, target, true)?;
+        let src = TiledGeoTiff::open_with(path, fallback_body, SharedChunkCache::new(0), 0, target, true)?;
         return Ok(RgbaGrid::new_with_crs(w, h, transform, crs, src.read_all()?));
     }
     let color = dec.colortype()?;
@@ -531,8 +531,8 @@ struct CachedChunk {
 }
 
 struct ChunkLru {
-    entries: HashMap<u32, (u64, Arc<CachedChunk>)>,
-    order: BTreeMap<u64, u32>,
+    entries: HashMap<u64, (u64, Arc<CachedChunk>)>,
+    order: BTreeMap<u64, u64>,
     tick: u64,
     bytes: usize,
     max_bytes: usize,
@@ -549,33 +549,46 @@ impl ChunkLru {
         }
     }
 
-    fn get(&mut self, idx: u32) -> Option<Arc<CachedChunk>> {
-        let (old_tick, chunk) = self.entries.get_mut(&idx)?;
+    fn get(&mut self, key: u64) -> Option<Arc<CachedChunk>> {
+        let (old_tick, chunk) = self.entries.get_mut(&key)?;
         self.order.remove(old_tick);
         self.tick += 1;
         *old_tick = self.tick;
-        self.order.insert(self.tick, idx);
+        self.order.insert(self.tick, key);
         Some(Arc::clone(chunk))
     }
 
-    fn insert(&mut self, idx: u32, chunk: Arc<CachedChunk>) {
-        if let Some((old_tick, old)) = self.entries.remove(&idx) {
+    fn insert(&mut self, key: u64, chunk: Arc<CachedChunk>) {
+        if let Some((old_tick, old)) = self.entries.remove(&key) {
             self.order.remove(&old_tick);
             self.bytes = self.bytes.saturating_sub(old.data.len());
         }
         let sz = chunk.data.len();
         while self.bytes + sz > self.max_bytes && !self.order.is_empty() {
-            if let Some((&oldest_tick, &oldest_idx)) = self.order.iter().next() {
+            if let Some((&oldest_tick, &oldest_key)) = self.order.iter().next() {
                 self.order.remove(&oldest_tick);
-                if let Some((_, evicted)) = self.entries.remove(&oldest_idx) {
+                if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
                     self.bytes = self.bytes.saturating_sub(evicted.data.len());
                 }
             }
         }
         self.tick += 1;
         self.bytes += sz;
-        self.order.insert(self.tick, idx);
-        self.entries.insert(idx, (self.tick, chunk));
+        self.order.insert(self.tick, key);
+        self.entries.insert(key, (self.tick, chunk));
+    }
+}
+
+/// Shared LRU chunk cache across all panels of a multi-file GeoTIFF mosaic, so active panels
+/// can use the full RAM budget instead of splitting it rigidly `budget / num_files`.
+#[derive(Clone)]
+pub struct SharedChunkCache {
+    inner: Arc<Mutex<ChunkLru>>,
+}
+
+impl SharedChunkCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self { inner: Arc::new(Mutex::new(ChunkLru::new(max_bytes))) }
     }
 }
 
@@ -600,7 +613,8 @@ pub struct TiledGeoTiff {
     nodata_u8: Option<u8>,
     nodata_f32: Option<f32>,
     f32_scale: Option<f32>,
-    cache: Mutex<ChunkLru>,
+    source_id: u64,
+    cache: Arc<Mutex<ChunkLru>>,
     inflight: Mutex<HashMap<u32, Arc<(Mutex<bool>, Condvar)>>>,
     decoders: Mutex<Vec<Decoder<TiffFile>>>,
     mask_decoders: Mutex<Vec<Decoder<TiffFile>>>,
@@ -621,11 +635,29 @@ impl TiledGeoTiff {
         cache_bytes: usize,
         target: Option<OverviewTarget>,
     ) -> Result<Self> {
-        Self::open_with(path, fallback_body, cache_bytes, target, false)
+        Self::open_with(path, fallback_body, SharedChunkCache::new(cache_bytes), 0, target, false)
+    }
+
+    /// Open a GeoTIFF sharing a [`SharedChunkCache`] across multiple mosaic panels.
+    pub fn open_for_zoom_shared_on(
+        path: &Path,
+        fallback_body: &dyn ReferenceBody,
+        shared: &SharedChunkCache,
+        source_id: u32,
+        target: Option<OverviewTarget>,
+    ) -> Result<Self> {
+        Self::open_with(path, fallback_body, shared.clone(), u64::from(source_id) << 32, target, false)
     }
 
     /// `whole_scale` looks at every chunk of Float32 imagery for its largest value, not at a few.
-    fn open_with(path: &Path, fallback_body: &dyn ReferenceBody, cache_bytes: usize, target: Option<OverviewTarget>, whole_scale: bool) -> Result<Self> {
+    fn open_with(
+        path: &Path,
+        fallback_body: &dyn ReferenceBody,
+        shared: SharedChunkCache,
+        source_id: u64,
+        target: Option<OverviewTarget>,
+        whole_scale: bool,
+    ) -> Result<Self> {
         let tiff = Tiff::open(path)?;
         let mut dec = tiff.decoder(0)?;
         let (base_w, base_h) = dec.dimensions()?;
@@ -699,7 +731,8 @@ impl TiledGeoTiff {
             nodata_u8,
             nodata_f32,
             f32_scale,
-            cache: Mutex::new(ChunkLru::new(cache_bytes)),
+            source_id,
+            cache: shared.inner,
             inflight: Mutex::new(HashMap::new()),
             decoders: Mutex::new(vec![dec]),
             mask_decoders: Mutex::new(vec![]),
@@ -719,9 +752,15 @@ impl TiledGeoTiff {
         }
     }
 
+    #[inline]
+    fn cache_key(&self, chunk_idx: u32) -> u64 {
+        self.source_id | u64::from(chunk_idx)
+    }
+
     fn get_chunk(&self, chunk_idx: u32) -> Option<Arc<CachedChunk>> {
+        let key = self.cache_key(chunk_idx);
         loop {
-            if let Some(hit) = self.cache.lock().unwrap().get(chunk_idx) {
+            if let Some(hit) = self.cache.lock().unwrap().get(key) {
                 return Some(hit);
             }
             // Single-flight deduplication: if another thread is already decoding this chunk,
@@ -751,7 +790,7 @@ impl TiledGeoTiff {
             let res = self.decode_chunk_uncached(chunk_idx);
             let out = match res {
                 Ok(chunk) => {
-                    self.cache.lock().unwrap().insert(chunk_idx, Arc::clone(&chunk));
+                    self.cache.lock().unwrap().insert(key, Arc::clone(&chunk));
                     Some(chunk)
                 }
                 Err(e) => {
@@ -767,6 +806,35 @@ impl TiledGeoTiff {
             }
             return out;
         }
+    }
+
+    /// Fetches all requested `indices` with a single cache lock for all hits, then decodes only
+    /// misses in a rotated order (`rot`) so adjacent tiles decode different strips concurrently
+    /// instead of convoying on the same `inflight` condvar.
+    fn get_chunks_batch(&self, indices: &[u32], rot: usize) -> Option<Vec<Arc<CachedChunk>>> {
+        let n = indices.len();
+        let mut out: Vec<Option<Arc<CachedChunk>>> = vec![None; n];
+        let mut misses: Vec<usize> = Vec::new();
+        {
+            let mut cache = self.cache.lock().unwrap();
+            for (pos, &idx) in indices.iter().enumerate() {
+                if let Some(hit) = cache.get(self.cache_key(idx)) {
+                    out[pos] = Some(hit);
+                } else {
+                    misses.push(pos);
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let m = misses.len();
+            let start = rot % m;
+            for k in 0..m {
+                let pos = misses[(start + k) % m];
+                let chunk = self.get_chunk(indices[pos])?;
+                out[pos] = Some(chunk);
+            }
+        }
+        Some(out.into_iter().map(|c| c.unwrap()).collect())
     }
 
     fn decode_chunk_uncached(&self, chunk_idx: u32) -> Result<Arc<CachedChunk>> {
@@ -958,11 +1026,42 @@ impl ImagerySource for TiledGeoTiff {
         }
 
         // Collect all distinct chunk indices touched by this tile once (zero per-pixel locking!).
-        let cy0 = (r_min.max(0) as usize) / self.chunk_h;
-        let cy1 = ((r_max.min(h_isize - 1) as usize) / self.chunk_h).min(self.chunks_y - 1);
-        let mut local_chunks: HashMap<u32, Arc<CachedChunk>> = HashMap::new();
-        if wrap_x {
-            // For global wrap-around tiles, enumerate touched chunk x-indices from the column array.
+        // Collect only the distinct chunk indices actually touched by `rows` and `cols`!
+        // For single-row strip GeoTIFFs (e.g. BMNG 500m 21600x1 strips), enumerating `cy0..=cy1`
+        // would decode 4-6x more unused strips between sampled rows and thrash the chunk cache.
+        let mut cy_list: Vec<usize> = Vec::with_capacity(size as usize * 2);
+        match mode {
+            Resampling::Nearest => {
+                for &sr in &rows {
+                    let rr = sr.round() as isize;
+                    if rr >= 0 && rr < h_isize {
+                        cy_list.push((rr as usize) / self.chunk_h);
+                    }
+                }
+            }
+            Resampling::Bilinear => {
+                for &sr in &rows {
+                    let r0 = sr.floor() as isize;
+                    if r0 >= 0 && r0 < h_isize {
+                        cy_list.push((r0 as usize) / self.chunk_h);
+                    }
+                    let r1 = r0 + 1;
+                    if r1 >= 0 && r1 < h_isize {
+                        cy_list.push((r1 as usize) / self.chunk_h);
+                    }
+                }
+            }
+        }
+        cy_list.sort_unstable();
+        cy_list.dedup();
+        if cy_list.is_empty() {
+            return None;
+        }
+
+        let mut cx_list: Vec<usize> = Vec::with_capacity(self.chunks_x.min(16));
+        if self.chunks_x == 1 {
+            cx_list.push(0);
+        } else if wrap_x {
             let mut cx_seen = vec![false; self.chunks_x];
             for &col in &cols {
                 let c0 = col.floor() as isize;
@@ -971,25 +1070,160 @@ impl ImagerySource for TiledGeoTiff {
                     cx_seen[u / self.chunk_w] = true;
                 }
             }
-            for cy in cy0..=cy1 {
-                for (cx, &used) in cx_seen.iter().enumerate() {
-                    if used {
-                        let idx = (cy * self.chunks_x + cx) as u32;
-                        let chunk = self.get_chunk(idx)?;
-                        local_chunks.insert(idx, chunk);
-                    }
+            for (cx, &used) in cx_seen.iter().enumerate() {
+                if used {
+                    cx_list.push(cx);
                 }
             }
         } else {
             let cx0 = (c_min.max(0) as usize) / self.chunk_w;
             let cx1 = ((c_max.min(w_isize - 1) as usize) / self.chunk_w).min(self.chunks_x - 1);
-            for cy in cy0..=cy1 {
-                for cx in cx0..=cx1 {
-                    let idx = (cy * self.chunks_x + cx) as u32;
-                    let chunk = self.get_chunk(idx)?;
-                    local_chunks.insert(idx, chunk);
+            for cx in cx0..=cx1 {
+                cx_list.push(cx);
+            }
+        }
+
+        let mut needed: Vec<u32> = Vec::with_capacity(cy_list.len() * cx_list.len());
+        for &cy in &cy_list {
+            for &cx in &cx_list {
+                needed.push((cy * self.chunks_x + cx) as u32);
+            }
+        }
+        let fetched = self.get_chunks_batch(&needed, (ix as usize).wrapping_mul(31).wrapping_add(iy as usize * 7))?;
+
+        let sz = size as usize;
+        let mut rgba = vec![0u8; sz * sz * 4];
+        let mut any = false;
+
+        // Ultra-fast strip path (`chunks_x == 1`): index directly into a flat array by `cy - cy_min`
+        // (zero HashMap lookups) and resolve each output row's strip slice once per row.
+        if self.chunks_x == 1 {
+            let cy_min = cy_list[0];
+            let cy_max = *cy_list.last().unwrap();
+            let mut strip_table: Vec<Option<Arc<CachedChunk>>> = vec![None; cy_max - cy_min + 1];
+            for (&cy, chunk) in cy_list.iter().zip(fetched) {
+                strip_table[cy - cy_min] = Some(chunk);
+            }
+            let get_row_slice = |r: isize| -> Option<&[u8]> {
+                if r < 0 || r >= h_isize {
+                    return None;
+                }
+                let ru = r as usize;
+                let cy = ru / self.chunk_h;
+                let chunk = strip_table.get(cy.checked_sub(cy_min)?)?.as_ref()?;
+                let ly = ru - cy * self.chunk_h;
+                let start = ly * chunk.width * 4;
+                let end = start + chunk.width * 4;
+                if end <= chunk.data.len() { Some(&chunk.data[start..end]) } else { None }
+            };
+            let px_from_row = |row_bytes: Option<&[u8]>, c: isize| -> Option<[u8; 4]> {
+                let rb = row_bytes?;
+                let col = if wrap_x {
+                    c.rem_euclid(w_isize) as usize
+                } else if c < 0 || c >= w_isize {
+                    return None;
+                } else {
+                    c as usize
+                };
+                let idx = col * 4;
+                if idx + 4 > rb.len() {
+                    return None;
+                }
+                Some([rb[idx], rb[idx + 1], rb[idx + 2], rb[idx + 3]])
+            };
+            match mode {
+                Resampling::Nearest => {
+                    for r in 0..sz {
+                        let rr = rows[r].round() as isize;
+                        let rb = get_row_slice(rr);
+                        if rb.is_none() {
+                            continue;
+                        }
+                        let row_off = r * sz * 4;
+                        for c in 0..sz {
+                            if let Some(p) = px_from_row(rb, cols[c].round() as isize) {
+                                if p[3] > 0 {
+                                    any = true;
+                                }
+                                let off = row_off + c * 4;
+                                rgba[off..off + 4].copy_from_slice(&p);
+                            }
+                        }
+                    }
+                }
+                Resampling::Bilinear => {
+                    for r in 0..sz {
+                        let sr = rows[r];
+                        let r0 = sr.floor() as isize;
+                        let fy = sr - r0 as f64;
+                        let rb0 = get_row_slice(r0);
+                        let rb1 = get_row_slice(r0 + 1);
+                        if rb0.is_none() && rb1.is_none() {
+                            continue;
+                        }
+                        let row_off = r * sz * 4;
+                        for c in 0..sz {
+                            let sc = cols[c];
+                            let c0 = sc.floor() as isize;
+                            let fx = sc - c0 as f64;
+                            let p00 = px_from_row(rb0, c0);
+                            let p10 = px_from_row(rb0, c0 + 1);
+                            let p01 = px_from_row(rb1, c0);
+                            let p11 = px_from_row(rb1, c0 + 1);
+                            let w00 = (1.0 - fx) * (1.0 - fy);
+                            let w10 = fx * (1.0 - fy);
+                            let w01 = (1.0 - fx) * fy;
+                            let w11 = fx * fy;
+                            if let (Some(a), Some(b), Some(d), Some(e)) = (p00, p10, p01, p11)
+                                && (a[3] & b[3] & d[3] & e[3]) == 255
+                            {
+                                any = true;
+                                let off = row_off + c * 4;
+                                rgba[off] = (w00 * a[0] as f64 + w10 * b[0] as f64 + w01 * d[0] as f64 + w11 * e[0] as f64).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 1] = (w00 * a[1] as f64 + w10 * b[1] as f64 + w01 * d[1] as f64 + w11 * e[1] as f64).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 2] = (w00 * a[2] as f64 + w10 * b[2] as f64 + w01 * d[2] as f64 + w11 * e[2] as f64).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 3] = 255;
+                                continue;
+                            }
+                            let samples = [(p00, w00), (p10, w10), (p01, w01), (p11, w11)];
+                            let (mut r_acc, mut g_acc, mut b_acc, mut a_acc, mut w_rgb, mut w_all) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                            for (px, w) in samples {
+                                let Some(p) = px else { continue };
+                                let a = p[3] as f64 / 255.0;
+                                w_all += w;
+                                a_acc += w * a;
+                                let wa = w * a;
+                                w_rgb += wa;
+                                r_acc += wa * p[0] as f64;
+                                g_acc += wa * p[1] as f64;
+                                b_acc += wa * p[2] as f64;
+                            }
+                            if w_all == 0.0 {
+                                continue;
+                            }
+                            let off = row_off + c * 4;
+                            if w_rgb == 0.0 {
+                                rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                            } else {
+                                let a_out = ((a_acc / w_all) * 255.0).round().clamp(0.0, 255.0) as u8;
+                                if a_out > 0 {
+                                    any = true;
+                                }
+                                rgba[off] = (r_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 1] = (g_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 2] = (b_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                                rgba[off + 3] = a_out;
+                            }
+                        }
+                    }
                 }
             }
+            return if any { Some(rgba) } else { None };
+        }
+
+        let mut local_chunks: HashMap<u32, Arc<CachedChunk>> = HashMap::with_capacity(needed.len());
+        for (idx, chunk) in needed.into_iter().zip(fetched) {
+            local_chunks.insert(idx, chunk);
         }
 
         let pixel_local = |c: isize, r: isize| -> Option<[u8; 4]> {
@@ -1017,9 +1251,6 @@ impl ImagerySource for TiledGeoTiff {
             Some([chunk.data[idx], chunk.data[idx + 1], chunk.data[idx + 2], chunk.data[idx + 3]])
         };
 
-        let sz = size as usize;
-        let mut rgba = vec![0u8; sz * sz * 4];
-        let mut any = false;
         match mode {
             Resampling::Nearest => {
                 for r in 0..sz {
@@ -1080,6 +1311,201 @@ impl ImagerySource for TiledGeoTiff {
                             rgba[off + 2] = (b_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
                             rgba[off + 3] = a_out;
                         }
+                    }
+                }
+            }
+        }
+        if any { Some(rgba) } else { None }
+    }
+
+    fn render_tile_lon_lats(&self, lon_lats: &[(f64, f64)], tile_bounds: LonLatBounds, size: u32, mode: Resampling) -> Option<Vec<u8>> {
+        if !self.bounds().overlaps(&tile_bounds) {
+            return None;
+        }
+        let raw = self.transform.bounds(self.width, self.height);
+        let wrap_x = match self.crs {
+            GridCrs::Geographic => raw.is_global_lon(),
+            GridCrs::WebMercator3857 => (raw.east - raw.west) >= (2.0 * WEB_MERCATOR_HALF_WORLD - 1e3),
+        };
+        let w_isize = self.width as isize;
+        let h_isize = self.height as isize;
+        let n_px = (size as usize) * (size as usize);
+        let mut coords: Vec<(f64, f64)> = Vec::with_capacity(n_px);
+        let mut needed: Vec<u32> = Vec::with_capacity(size as usize * 4);
+        let mut add_chunk = |c: isize, r: isize| {
+            if r < 0 || r >= h_isize {
+                return;
+            }
+            let col = if wrap_x {
+                c.rem_euclid(w_isize) as usize
+            } else if c < 0 || c >= w_isize {
+                return;
+            } else {
+                c as usize
+            };
+            let cx = col / self.chunk_w;
+            let cy = (r as usize) / self.chunk_h;
+            needed.push((cy * self.chunks_x + cx) as u32);
+        };
+        for &(lon, lat) in lon_lats {
+            let (col, row) = match self.crs {
+                GridCrs::Geographic => {
+                    let lon = if wrap_x {
+                        let mut l = lon;
+                        while l < raw.west {
+                            l += 360.0;
+                        }
+                        while l >= raw.east {
+                            l -= 360.0;
+                        }
+                        l
+                    } else {
+                        lon
+                    };
+                    self.transform.lon_lat_to_pixel(lon, lat)
+                }
+                GridCrs::WebMercator3857 => {
+                    let (mx, my) = lon_lat_to_mercator_m(lon, lat);
+                    self.transform.lon_lat_to_pixel(mx, my)
+                }
+            };
+            coords.push((col, row));
+            match mode {
+                Resampling::Nearest => add_chunk(col.round() as isize, row.round() as isize),
+                Resampling::Bilinear => {
+                    let c0 = col.floor() as isize;
+                    let r0 = row.floor() as isize;
+                    add_chunk(c0, r0);
+                    add_chunk(c0 + 1, r0);
+                    add_chunk(c0, r0 + 1);
+                    add_chunk(c0 + 1, r0 + 1);
+                }
+            }
+        }
+        if needed.is_empty() {
+            return None;
+        }
+        needed.sort_unstable();
+        needed.dedup();
+        let rot = (tile_bounds.west.to_bits() as usize).wrapping_mul(31) ^ (tile_bounds.south.to_bits() as usize);
+        let fetched = self.get_chunks_batch(&needed, rot)?;
+
+        // Flat O(1) chunk table for strip GeoTIFFs (`chunks_x == 1`) to eliminate 262k SipHash
+        // lookups per 256x256 tile; HashMap fallback only for 2D tiled GeoTIFFs.
+        let mut strip_min = 0usize;
+        let mut strip_table: Vec<Option<Arc<CachedChunk>>> = Vec::new();
+        let mut local_chunks: HashMap<u32, Arc<CachedChunk>> = HashMap::new();
+        if self.chunks_x == 1 {
+            strip_min = needed[0] as usize;
+            let strip_max = *needed.last().unwrap() as usize;
+            strip_table = vec![None; strip_max - strip_min + 1];
+            for (idx, chunk) in needed.into_iter().zip(fetched) {
+                strip_table[idx as usize - strip_min] = Some(chunk);
+            }
+        } else {
+            local_chunks.reserve(needed.len());
+            for (idx, chunk) in needed.into_iter().zip(fetched) {
+                local_chunks.insert(idx, chunk);
+            }
+        }
+
+        let pixel_local = |c: isize, r: isize| -> Option<[u8; 4]> {
+            if r < 0 || r >= h_isize {
+                return None;
+            }
+            let col = if wrap_x {
+                c.rem_euclid(w_isize) as usize
+            } else if c < 0 || c >= w_isize {
+                return None;
+            } else {
+                c as usize
+            };
+            let row = r as usize;
+            let (chunk, lx, ly) = if self.chunks_x == 1 {
+                let cy = row / self.chunk_h;
+                let chunk = strip_table.get(cy.checked_sub(strip_min)?)?.as_ref()?;
+                (chunk, col, row - cy * self.chunk_h)
+            } else {
+                let cx = col / self.chunk_w;
+                let cy = row / self.chunk_h;
+                let chunk_idx = (cy * self.chunks_x + cx) as u32;
+                let chunk = local_chunks.get(&chunk_idx)?;
+                (chunk, col - cx * self.chunk_w, row - cy * self.chunk_h)
+            };
+            let idx = (ly * chunk.width + lx) * 4;
+            if idx + 4 > chunk.data.len() {
+                return None;
+            }
+            Some([chunk.data[idx], chunk.data[idx + 1], chunk.data[idx + 2], chunk.data[idx + 3]])
+        };
+
+        let mut rgba = vec![0u8; n_px * 4];
+        let mut any = false;
+        match mode {
+            Resampling::Nearest => {
+                for (i, &(sc, sr)) in coords.iter().enumerate() {
+                    if let Some(p) = pixel_local(sc.round() as isize, sr.round() as isize) {
+                        if p[3] > 0 {
+                            any = true;
+                        }
+                        let off = i * 4;
+                        rgba[off..off + 4].copy_from_slice(&p);
+                    }
+                }
+            }
+            Resampling::Bilinear => {
+                for (i, &(sc, sr)) in coords.iter().enumerate() {
+                    let c0 = sc.floor() as isize;
+                    let r0 = sr.floor() as isize;
+                    let fx = sc - c0 as f64;
+                    let fy = sr - r0 as f64;
+                    let p00 = pixel_local(c0, r0);
+                    let p10 = pixel_local(c0 + 1, r0);
+                    let p01 = pixel_local(c0, r0 + 1);
+                    let p11 = pixel_local(c0 + 1, r0 + 1);
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    if let (Some(a), Some(b), Some(d), Some(e)) = (p00, p10, p01, p11)
+                        && (a[3] & b[3] & d[3] & e[3]) == 255
+                    {
+                        any = true;
+                        let off = i * 4;
+                        rgba[off] = (w00 * a[0] as f64 + w10 * b[0] as f64 + w01 * d[0] as f64 + w11 * e[0] as f64).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 1] = (w00 * a[1] as f64 + w10 * b[1] as f64 + w01 * d[1] as f64 + w11 * e[1] as f64).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 2] = (w00 * a[2] as f64 + w10 * b[2] as f64 + w01 * d[2] as f64 + w11 * e[2] as f64).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 3] = 255;
+                        continue;
+                    }
+                    let samples = [(p00, w00), (p10, w10), (p01, w01), (p11, w11)];
+                    let (mut r_acc, mut g_acc, mut b_acc, mut a_acc, mut w_rgb, mut w_all) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                    for (px, w) in samples {
+                        let Some(p) = px else { continue };
+                        let a = p[3] as f64 / 255.0;
+                        w_all += w;
+                        a_acc += w * a;
+                        let wa = w * a;
+                        w_rgb += wa;
+                        r_acc += wa * p[0] as f64;
+                        g_acc += wa * p[1] as f64;
+                        b_acc += wa * p[2] as f64;
+                    }
+                    if w_all == 0.0 {
+                        continue;
+                    }
+                    let off = i * 4;
+                    if w_rgb == 0.0 {
+                        rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let a_out = ((a_acc / w_all) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        if a_out > 0 {
+                            any = true;
+                        }
+                        rgba[off] = (r_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 1] = (g_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 2] = (b_acc / w_rgb).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 3] = a_out;
                     }
                 }
             }

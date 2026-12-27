@@ -1061,12 +1061,13 @@ fn run_imagery(args: &[String]) -> Result<()> {
     let ov_target = Some(OverviewTarget::for_zoom(opts.max_order, opts.tile_size));
     let proj: &dyn TileProjection = tile_projection(mercator, latitude.as_deref(), ellipsoid.as_deref(), maps_earth(ref_body, &inputs))?;
     let st = if use_streaming {
-        let per_file_cache = (budget / inputs.len().max(1)).max(4 << 20);
+        let shared_cache = cosmotiler::raster::geotiff::SharedChunkCache::new(budget);
         let sources: Vec<Box<dyn ImagerySource>> = inputs
             .par_iter()
-            .map(|p| -> Result<Box<dyn ImagerySource>> {
+            .enumerate()
+            .map(|(idx, p)| -> Result<Box<dyn ImagerySource>> {
                 if geotiff_dimensions(p).is_some() {
-                    Ok(Box::new(TiledGeoTiff::open_for_zoom_on(p, ref_body, per_file_cache, ov_target)?))
+                    Ok(Box::new(TiledGeoTiff::open_for_zoom_shared_on(p, ref_body, &shared_cache, idx as u32, ov_target)?))
                 } else {
                     Ok(Box::new(read_imagery_file_on(p, ref_body)?))
                 }

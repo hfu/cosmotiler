@@ -438,24 +438,35 @@ fn render_imagery_tile_in(
     }
     let n = (1u64 << z) as f64;
     let s = size as f64;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let mut any = false;
+    let sz = size as usize;
+    let mut lon_lats = Vec::with_capacity(sz * sz);
+    let (mut west, mut east, mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for row in 0..size {
         // North-up face coordinates: row 0 is the top edge (largest fy in this tile).
         let fy = (iy as f64 + ((size - 1 - row) as f64 + 0.5) / s) / n;
         for col in 0..size {
             let fx = (ix as f64 + (col as f64 + 0.5) / s) / n;
             let (lon, lat) = proj.to_lon_lat(face, fx, fy);
-            if let Some(p) = src.sample(lon, lat, mode) {
-                if p[3] > 0 {
-                    any = true;
-                }
-                let off = ((row * size + col) * 4) as usize;
-                rgba[off..off + 4].copy_from_slice(&p);
-            }
+            if lon < west { west = lon; }
+            if lon > east { east = lon; }
+            if lat < south { south = lat; }
+            if lat > north { north = lat; }
+            lon_lats.push((lon, lat));
         }
     }
-    if any { Some(rgba) } else { None }
+    // Conservative padding for bilinear boundary samples and antimeridian-spanning HEALPix tiles.
+    let (west, east) = if east - west > 180.0 {
+        (-180.0, 180.0)
+    } else {
+        ((west - 0.1).max(-180.0), (east + 0.1).min(180.0))
+    };
+    let tb = LonLatBounds {
+        west,
+        south: (south - 0.1).max(-90.0),
+        east,
+        north: (north + 0.1).min(90.0),
+    };
+    src.render_tile_lon_lats(&lon_lats, tb, size, mode)
 }
 
 fn downsample_imagery_level(children: &BTreeMap<(u8, u32, u32), Vec<u8>>, size: u32) -> BTreeMap<(u8, u32, u32), Vec<u8>> {
