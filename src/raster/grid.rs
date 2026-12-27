@@ -2,6 +2,7 @@
 //! (and native EPSG:3857 Web Mercator metres).
 
 use crate::core::projection::{MAX_LAT, TileProjection, WebMercator};
+use crate::raster::crs::Projection;
 
 /// WGS84 equatorial radius used by EPSG:3857 (Pseudo-Mercator), in metres.
 pub const WEB_MERCATOR_R: f64 = 6_378_137.0;
@@ -9,13 +10,15 @@ pub const WEB_MERCATOR_R: f64 = 6_378_137.0;
 pub const WEB_MERCATOR_HALF_WORLD: f64 = std::f64::consts::PI * WEB_MERCATOR_R;
 
 /// Coordinate reference system of a raster grid's [`GeoTransform`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum GridCrs {
     /// Geographic / planetographic longitude & latitude in degrees (`EPSG:4326`, etc.).
     #[default]
     Geographic,
     /// Projected Web Mercator metres (`EPSG:3857`).
     WebMercator3857,
+    /// Metres of another map projection.
+    Projected(Projection),
 }
 
 /// Convert geographic `(lon, lat)` degrees to EPSG:3857 metres `(x, y)`.
@@ -205,7 +208,19 @@ pub fn mercator_tile_bounds(z: u8, ix: u32, iy: u32) -> LonLatBounds {
     LonLatBounds { west, south, east, north }
 }
 
-/// Precompute source pixel column & row arrays for a north-up Web Mercator tile `(z, ix, iy)`.
+/// The longitude and latitude of each pixel of a north-up Web Mercator tile, row by row.
+pub fn mercator_lon_lats(z: u8, ix: u32, iy: u32, size: u32) -> Vec<(f64, f64)> {
+    let (n, s) = ((1u64 << z) as f64, size as f64);
+    let lons: Vec<f64> = (0..size).map(|c| (ix as f64 + (c as f64 + 0.5) / s) / n * 360.0 - 180.0).collect();
+    let lat = |r: u32| {
+        let fy = (iy as f64 + ((size - 1 - r) as f64 + 0.5) / s) / n;
+        ((2.0 * fy - 1.0) * std::f64::consts::PI).sinh().atan().to_degrees()
+    };
+    (0..size).flat_map(|r| { let lat = lat(r); lons.iter().map(move |&lon| (lon, lat)) }).collect()
+}
+
+/// Precompute source pixel column & row arrays for a north-up Web Mercator tile `(z, ix, iy)`, for
+/// a raster whose columns and rows are the tile's (none in another projection).
 pub fn precompute_mercator_col_row(
     z: u8,
     ix: u32,
@@ -215,7 +230,7 @@ pub fn precompute_mercator_col_row(
     crs: GridCrs,
     width: usize,
     height: usize,
-) -> (Vec<f64>, Vec<f64>, bool) {
+) -> Option<(Vec<f64>, Vec<f64>, bool)> {
     let n = (1u64 << z) as f64;
     let s = size as f64;
     let raw = tf.bounds(width, height);
@@ -242,7 +257,7 @@ pub fn precompute_mercator_col_row(
                 let lat = ((2.0 * fy - 1.0) * std::f64::consts::PI).sinh().atan().to_degrees();
                 rows.push((lat - tf.origin_lat) / tf.pixel_lat - 0.5);
             }
-            (cols, rows, wrap_x)
+            Some((cols, rows, wrap_x))
         }
         GridCrs::WebMercator3857 => {
             let wrap_x = (raw.east - raw.west) >= (2.0 * WEB_MERCATOR_HALF_WORLD - 1e3);
@@ -256,8 +271,9 @@ pub fn precompute_mercator_col_row(
                 let my = (fy * 2.0 - 1.0) * WEB_MERCATOR_HALF_WORLD;
                 rows.push((my - tf.origin_lat) / tf.pixel_lat - 0.5);
             }
-            (cols, rows, wrap_x)
+            Some((cols, rows, wrap_x))
         }
+        GridCrs::Projected(_) => None,
     }
 }
 
@@ -361,6 +377,7 @@ impl ImagerySource for RgbaGrid {
                 let (east, north) = mercator_m_to_lon_lat(raw.east, raw.north);
                 LonLatBounds { west, south, east, north }
             }
+            GridCrs::Projected(p) => p.bounds(&self.transform, self.width, self.height),
         }
     }
 
@@ -391,12 +408,17 @@ impl ImagerySource for RgbaGrid {
                 let (col, row) = self.transform.lon_lat_to_pixel(mx, my);
                 self.sample_pixel(col, row, wrap_x, mode)
             }
+            GridCrs::Projected(p) => {
+                let (x, y) = p.forward(lon, lat)?;
+                let (col, row) = self.transform.lon_lat_to_pixel(x, y);
+                self.sample_pixel(col, row, false, mode)
+            }
         }
     }
 
     fn sample_mercator(&self, fx: f64, fy: f64, mode: Resampling) -> Option<[u8; 4]> {
         match self.crs {
-            GridCrs::Geographic => {
+            GridCrs::Geographic | GridCrs::Projected(_) => {
                 let (lon, lat) = WebMercator.to_lon_lat(0, fx, fy);
                 self.sample(lon, lat, mode)
             }
@@ -412,7 +434,10 @@ impl ImagerySource for RgbaGrid {
     }
 
     fn render_tile_mercator(&self, z: u8, ix: u32, iy: u32, size: u32, mode: Resampling) -> Option<Vec<u8>> {
-        let (cols, rows, wrap_x) = precompute_mercator_col_row(z, ix, iy, size, &self.transform, self.crs, self.width, self.height);
+        let Some((cols, rows, wrap_x)) = precompute_mercator_col_row(z, ix, iy, size, &self.transform, self.crs, self.width, self.height) else {
+            let tile = mercator_tile_bounds(z, ix, iy);
+            return if self.bounds().overlaps(&tile) { self.render_tile_lon_lats(&mercator_lon_lats(z, ix, iy, size), tile, size, mode) } else { None };
+        };
         let h_isize = self.height as isize;
         let w_isize = self.width as isize;
         // Quick vertical bounds rejection before allocating the tile buffer.
@@ -536,6 +561,7 @@ impl DemSource for DemGrid {
                 let (east, north) = mercator_m_to_lon_lat(raw.east, raw.north);
                 LonLatBounds { west, south, east, north }
             }
+            GridCrs::Projected(p) => p.bounds(&self.transform, self.width, self.height),
         }
     }
 
@@ -566,12 +592,17 @@ impl DemSource for DemGrid {
                 let (col, row) = self.transform.lon_lat_to_pixel(mx, my);
                 self.sample_value(col, row, wrap_x, mode)
             }
+            GridCrs::Projected(p) => {
+                let (x, y) = p.forward(lon, lat)?;
+                let (col, row) = self.transform.lon_lat_to_pixel(x, y);
+                self.sample_value(col, row, false, mode)
+            }
         }
     }
 
     fn sample_mercator(&self, fx: f64, fy: f64, mode: Resampling) -> Option<f32> {
         match self.crs {
-            GridCrs::Geographic => {
+            GridCrs::Geographic | GridCrs::Projected(_) => {
                 let (lon, lat) = WebMercator.to_lon_lat(0, fx, fy);
                 self.sample(lon, lat, mode)
             }
@@ -684,7 +715,7 @@ impl ImagerySource for ImageryMosaic {
                             let (b, g) = &self.grids[ci];
                             if b.contains(lon, lat) {
                                 let p = match g.crs {
-                                    GridCrs::Geographic => g.sample(lon, lat, mode),
+                                    GridCrs::Geographic | GridCrs::Projected(_) => g.sample(lon, lat, mode),
                                     GridCrs::WebMercator3857 => g.sample_mercator(fx, fy, mode),
                                 };
                                 if let Some(p) = p {

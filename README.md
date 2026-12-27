@@ -135,7 +135,7 @@ Same inputs, thread count, memory cap, tile size, resampling (`bilinear`), and o
 - Measured at `78d76a7` with `cosmotiler imagery ... --projection mercator --min-zoom 0 --max-zoom 6 --tile-size 256 --format webp --quality 82 --webp-method 2 --resampling bilinear`.
 - \*Moon PDS panels span `[180..360]` eastern longitude; Cosmotiler normalizes them into `[-180..0]` automatically (writing all 3,109 global tiles), whereas `gdalwarp` without manual longitude wrapping drops the eastern hemisphere (1,595 tiles).
 - **Bounded-memory mode (`--spill-memory`)**: Inputs whose uncompressed RGBA exceeds 2 GiB (or any run given `--spill-memory SIZE`) stream GeoTIFF chunks through an LRU cache and depth-first quadtree pyramid instead of decoding whole files into RAM (e.g. 8-panel Moon WAC at 512×512 q=82 m=2, 4t / 8 GB cap: **24.8 s** at **448 MiB** peak RSS; in-memory: **15.6 s** at 1.54 GiB).
-- **CRS & COG support**: Geographic (`EPSG:4326`), Projected Equirectangular (`CT_Equirectangular = 17` on Earth, Moon, Mars, or embedded GeoKey ellipsoids), and Projected Web Mercator (`EPSG:3857` / `CT_Mercator = 7`, sampled directly without `3857 -> lon/lat -> 3857` round-trips), with automatic local COG internal overview IFD selection for `--max-zoom`.
+- **CRS & COG support**: Geographic (`EPSG:4326`), Projected Equirectangular (`CT_Equirectangular = 17` on Earth, Moon, Mars, or embedded GeoKey ellipsoids), and Projected Web Mercator (`EPSG:3857` / `CT_Mercator = 7`, sampled directly without `3857 -> lon/lat -> 3857` round-trips), and Transverse Mercator (`CT_TransverseMercator = 1`: UTM on WGS84, NAD83, ETRS89, GDA, SIRGAS 2000, and JGD; Japan's plane rectangular systems; NZTM; or by its parameters) and Polar Stereographic (`EPSG:3031`, `3413`, ..., or `15`), the 279 EPSG codes within 0.1 mm of PROJ ([`crs.rs`](src/raster/crs.rs)), with automatic local COG internal overview IFD selection for `--max-zoom`.
 
 </details>
 
@@ -192,7 +192,7 @@ cargo build --release
 # Vector (one .equat archive, with no intermediate face PMTiles)
 ./target/release/cosmotiler vector monaco.osm.pbf out/monaco.equat --projection healpix [--ellipsoid wgs84|grs80] [--min-zoom 4] [--max-zoom 14]
 
-# Imagery (single or multi-file GeoTIFF mosaic: Geographic, Equirectangular, or EPSG:3857)
+# Imagery (single or multi-file GeoTIFF mosaic: Geographic, Equirectangular, EPSG:3857, UTM and other Transverse Mercator, or Polar Stereographic)
 ./target/release/cosmotiler imagery earth_*.tif out/earth.pmtiles [--projection mercator|healpix] [--latitude authalic|geodetic] [--ellipsoid wgs84|grs80] [--min-zoom 0] [--max-zoom 6] [--format webp|png|jpg] [--quality 85] [--webp-method 4] [--lossless] [--center lon,lat[,zoom]] [--spill-memory 512M]
 ./target/release/cosmotiler imagery WAC_HAPKE_3BAND_*.TIF out/moon.pmtiles --min-zoom 0 --max-zoom 6 --format webp
 ./target/release/cosmotiler imagery hrsc_globalmosaic.rgb.tif out/mars.pmtiles --min-zoom 0 --max-zoom 6 --format webp
@@ -304,7 +304,7 @@ cargo bench --bench pipeline   # micro-benchmarks for projection, clipping, MLT,
 - Label grids that span tiles (labels near tile edges are ranked per tile, within the tile's buffer).
 - An area covering an entire face with no rings passing through that face.
 - Unbounded extracts whose coastlines end inside the data box (extract with `osmium extract --set-bounds` so coastlines are clipped cleanly).
-- Projected CRS GeoTIFFs other than Equirectangular and EPSG:3857 (e.g. Polar Stereographic, UTM) and rotated ones, which are refused; LERC and LZMA compression; internal masks of DEMs, which are ignored; remote HTTP range COG reading, and bounded-memory streaming for DEM.
+- GeoTIFFs in other projections than Equirectangular, EPSG:3857, Transverse Mercator, and Polar Stereographic (e.g. Lambert Conformal Conic, Albers), those on datums that are not near WGS84 (e.g. Tokyo, NAD27, OSGB36), and rotated ones, which are refused; LERC and LZMA compression; internal masks of DEMs, which are ignored; remote HTTP range COG reading, and bounded-memory streaming for DEM.
 - Shortbread TODO items also omitted by Planetiler's profile (z-order, disputed boundaries from relations).
 
 </details>

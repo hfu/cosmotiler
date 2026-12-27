@@ -4,6 +4,7 @@
 use std::ops::RangeInclusive;
 
 use anyhow::{Result, bail};
+use cosmotiler::raster::crs::Projection;
 use serde_json::{Value, json};
 
 /// Raised when a field of the capabilities changes its meaning or goes away; new fields do not
@@ -37,6 +38,12 @@ fn options() -> Value {
     ])
 }
 
+const POLAR: [u16; 4] = [3031, 3413, 3976, 3995];
+
+fn epsg(of: impl Fn(u16) -> bool) -> Vec<u16> {
+    (1..u16::MAX).filter(|&c| of(c) && Projection::from_epsg(c).is_some()).collect()
+}
+
 /// What an installed `cosmotiler imagery` can do, for programs that choose a backend by it.
 pub fn capabilities() -> Value {
     json!({
@@ -68,6 +75,9 @@ pub fn capabilities() -> Value {
                     {"type": "geographic", "epsg": [4326]},
                     {"type": "web_mercator", "epsg": [3857, 3785]},
                     {"type": "equirectangular", "epsg": [], "geotiff_coord_trans": 17},
+                    // By code, or by parameters on a datum near WGS84 or on another body.
+                    {"type": "transverse_mercator", "epsg": epsg(|c| !POLAR.contains(&c)), "geotiff_coord_trans": 1},
+                    {"type": "polar_stereographic", "epsg": epsg(|c| POLAR.contains(&c)), "geotiff_coord_trans": 15},
                 ],
                 "north_up_only": true,
                 "samples": [

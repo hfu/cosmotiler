@@ -14,11 +14,12 @@ use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
 
 use crate::core::body::{self, CustomBody, ReferenceBody};
-use crate::core::projection::{TileProjection, WebMercator};
+use crate::core::projection::{MAX_LAT, TileProjection, WebMercator};
 use crate::raster::bands::{Bands, Tiff, TiffFile, read_mask};
+use crate::raster::crs::{Keys, Projection};
 use crate::raster::grid::{
     DemGrid, GeoTransform, GridCrs, ImagerySource, LonLatBounds, Resampling, RgbaGrid,
-    WEB_MERCATOR_HALF_WORLD, lon_lat_to_mercator_m, mercator_m_to_lon_lat, precompute_mercator_col_row,
+    WEB_MERCATOR_HALF_WORLD, lon_lat_to_mercator_m, mercator_lon_lats, mercator_m_to_lon_lat, mercator_tile_bounds, precompute_mercator_col_row,
 };
 
 /// Read raw affine transform in the file's native CRS units (degrees or metres).
@@ -82,6 +83,9 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
         let mut center_lon_deg: f64 = 0.0;
         let mut false_easting: f64 = 0.0;
         let mut false_northing: f64 = 0.0;
+        let mut unit: Option<u16> = None;
+        let mut shifted = false;
+        let mut params = Keys::default();
 
         if keys.len() >= 4 {
             let nkeys = keys[3] as usize;
@@ -97,7 +101,7 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                 if base + 3 >= keys.len() {
                     break;
                 }
-                let (key_id, loc, _cnt, val) = (keys[base], keys[base + 1], keys[base + 2], keys[base + 3]);
+                let (key_id, loc, count, val) = (keys[base], keys[base + 1], keys[base + 2], keys[base + 3]);
                 match key_id {
                     1024 if loc == 0 => model_type = Some(val),   // GTModelTypeGeoKey
                     1025 if loc == 0 => pixel_is_point = val == 2, // GTRasterTypeGeoKey
@@ -106,6 +110,14 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                     2057 => if let Some(v) = get_double(loc, val) { semi_major = Some(v); }, // GeogSemiMajorAxisGeoKey
                     2058 => if let Some(v) = get_double(loc, val) { semi_minor = Some(v); }, // GeogSemiMinorAxisGeoKey
                     2059 => if let Some(v) = get_double(loc, val) { inv_flattening = Some(v); }, // GeogInvFlatteningGeoKey
+                    2048 if loc == 0 => params.geographic = Some(val), // GeographicTypeGeoKey
+                    2054 if loc == 0 => params.angular_unit = Some(val), // GeogAngularUnitsGeoKey
+                    2062 if loc == 34736 => shifted = (0..count).any(|i| get_double(loc, val + i).is_some_and(|v| v != 0.0)), // GeogTOWGS84GeoKey
+                    3074 if loc == 0 => params.projection = Some(val), // ProjectionGeoKey
+                    3076 if loc == 0 => unit = Some(val), // ProjLinearUnitsGeoKey
+                    3081 => if let Some(v) = get_double(loc, val) { params.origin_lat = v; }, // ProjNatOriginLatGeoKey
+                    3092 => params.scale = get_double(loc, val), // ProjScaleAtNatOriginGeoKey
+                    3095 => params.pole_lon = get_double(loc, val), // ProjStraightVertPoleLongGeoKey
                     3078 => if let Some(v) = get_double(loc, val) { std_parallel_1_deg = v; }, // ProjStdParallel1GeoKey
                     3080 | 3088 => if let Some(v) = get_double(loc, val) { center_lon_deg = v; }, // ProjNatOriginLong / ProjCenterLong
                     3082 => if let Some(v) = get_double(loc, val) { false_easting = v; }, // ProjFalseEastingGeoKey
@@ -170,12 +182,40 @@ fn read_geotransform<R: std::io::Read + std::io::Seek>(
                             pixel_lat: lat1 - origin_lat,
                         };
                     }
-                    Some(other) => {
-                        bail!("unsupported projected GeoTIFF coordinate transform code {other} (supported: geographic, EPSG:3857, or CT_Equirectangular=17)");
-                    }
-                    None => {
-                        let code = projected_cs.map_or("unknown".to_string(), |c| format!("EPSG:{c}"));
-                        bail!("unsupported projected GeoTIFF CRS {code} (supported: geographic, EPSG:3857, or CT_Equirectangular=17): warp it to EPSG:3857 or EPSG:4326 first (gdalwarp)");
+                    _ => {
+                        const USER_DEFINED: u16 = 32767;
+                        let help = "supported: geographic, EPSG:3857, Equirectangular, and Transverse Mercator (UTM...) or Polar Stereographic near WGS84; warp it to EPSG:3857 or EPSG:4326 first (gdalwarp)";
+                        let code = projected_cs.filter(|&c| c != USER_DEFINED);
+                        let projection = match code.and_then(Projection::from_epsg) {
+                            Some(p) => p,
+                            None => {
+                                params.semi_major = semi_major;
+                                params.inverse_flattening = inv_flattening.or(match (semi_major, semi_minor) {
+                                    (Some(a), Some(b)) if a > b => Some(a / (a - b)),
+                                    _ => None,
+                                });
+                                params.method = coord_trans;
+                                (params.origin_lon, params.easting, params.northing) = (center_lon_deg, false_easting, false_northing);
+                                let metres = match unit {
+                                    None | Some(9001) => 1.0,
+                                    Some(9002) => 0.3048,
+                                    Some(9003) => 1200.0 / 3937.0,
+                                    Some(u) => bail!("unsupported linear unit {u} of a projected GeoTIFF ({help})"),
+                                };
+                                params.easting *= metres;
+                                params.northing *= metres;
+                                tf = GeoTransform { origin_lon: tf.origin_lon * metres, origin_lat: tf.origin_lat * metres, pixel_lon: tf.pixel_lon * metres, pixel_lat: tf.pixel_lat * metres };
+                                let name = code.map_or("without an EPSG code".to_string(), |c| format!("EPSG:{c}"));
+                                if coord_trans.is_none() && params.projection.is_none() {
+                                    bail!("unsupported projected GeoTIFF CRS {name} ({help})");
+                                }
+                                if shifted {
+                                    bail!("unsupported projected GeoTIFF CRS {name}: its datum is shifted from WGS84 ({help})");
+                                }
+                                Projection::from_keys(&params).map_err(|e| anyhow::anyhow!("unsupported projected GeoTIFF CRS {name}: {e} ({help})"))?
+                            }
+                        };
+                        crs = GridCrs::Projected(projection);
                     }
                 }
             }
@@ -256,6 +296,9 @@ pub fn geotiff_dimensions(path: &Path) -> Option<(usize, usize)> {
     Some((w as usize, h as usize))
 }
 
+/// A pixel of no raster.
+const OUTSIDE: (f64, f64) = (-1e9, -1e9);
+
 /// Target ground resolution for selecting an internal COG overview IFD.
 #[derive(Debug, Clone, Copy)]
 pub struct OverviewTarget {
@@ -293,6 +336,11 @@ fn select_overview_ifd<R: std::io::Read + std::io::Seek>(
     let target_px = match crs {
         GridCrs::Geographic => t.deg_per_px,
         GridCrs::WebMercator3857 => t.m_per_px,
+        // Metres on the ground, of which a pixel of Web Mercator has fewest far from the equator.
+        GridCrs::Projected(p) => {
+            let b = p.bounds(&base_tf, base_w, base_h);
+            t.m_per_px * b.south.abs().max(b.north.abs()).min(MAX_LAT).to_radians().cos()
+        }
     };
     let base_px = base_tf.pixel_lon.abs().min(base_tf.pixel_lat.abs());
     if base_px <= 0.0 || target_px <= base_px * 1.5 || !dec.more_images() {
@@ -609,6 +657,7 @@ pub struct TiledGeoTiff {
     chunks_y: usize,
     pub transform: GeoTransform,
     pub crs: GridCrs,
+    bounds: LonLatBounds,
     color: ColorType,
     nodata_u8: Option<u8>,
     nodata_f32: Option<f32>,
@@ -727,6 +776,7 @@ impl TiledGeoTiff {
             chunks_y,
             transform,
             crs,
+            bounds: grid_bounds(&transform, crs, w, h),
             color,
             nodata_u8,
             nodata_f32,
@@ -950,17 +1000,23 @@ impl TiledGeoTiff {
     }
 }
 
+/// The box in degrees around a raster.
+fn grid_bounds(tf: &GeoTransform, crs: GridCrs, width: usize, height: usize) -> LonLatBounds {
+    let raw = tf.bounds(width, height);
+    match crs {
+        GridCrs::Geographic => raw,
+        GridCrs::WebMercator3857 => {
+            let (west, south) = mercator_m_to_lon_lat(raw.west, raw.south);
+            let (east, north) = mercator_m_to_lon_lat(raw.east, raw.north);
+            LonLatBounds { west, south, east, north }
+        }
+        GridCrs::Projected(p) => p.bounds(tf, width, height),
+    }
+}
+
 impl ImagerySource for TiledGeoTiff {
     fn bounds(&self) -> LonLatBounds {
-        let raw = self.transform.bounds(self.width, self.height);
-        match self.crs {
-            GridCrs::Geographic => raw,
-            GridCrs::WebMercator3857 => {
-                let (west, south) = mercator_m_to_lon_lat(raw.west, raw.south);
-                let (east, north) = mercator_m_to_lon_lat(raw.east, raw.north);
-                LonLatBounds { west, south, east, north }
-            }
-        }
+        self.bounds
     }
 
     fn sample(&self, lon: f64, lat: f64, mode: Resampling) -> Option<[u8; 4]> {
@@ -990,12 +1046,17 @@ impl ImagerySource for TiledGeoTiff {
                 let (col, row) = self.transform.lon_lat_to_pixel(mx, my);
                 self.sample_pixel(col, row, wrap_x, mode)
             }
+            GridCrs::Projected(p) => {
+                let (x, y) = p.forward(lon, lat)?;
+                let (col, row) = self.transform.lon_lat_to_pixel(x, y);
+                self.sample_pixel(col, row, false, mode)
+            }
         }
     }
 
     fn sample_mercator(&self, fx: f64, fy: f64, mode: Resampling) -> Option<[u8; 4]> {
         match self.crs {
-            GridCrs::Geographic => {
+            GridCrs::Geographic | GridCrs::Projected(_) => {
                 let (lon, lat) = WebMercator.to_lon_lat(0, fx, fy);
                 self.sample(lon, lat, mode)
             }
@@ -1011,7 +1072,10 @@ impl ImagerySource for TiledGeoTiff {
     }
 
     fn render_tile_mercator(&self, z: u8, ix: u32, iy: u32, size: u32, mode: Resampling) -> Option<Vec<u8>> {
-        let (cols, rows, wrap_x) = precompute_mercator_col_row(z, ix, iy, size, &self.transform, self.crs, self.width, self.height);
+        let Some((cols, rows, wrap_x)) = precompute_mercator_col_row(z, ix, iy, size, &self.transform, self.crs, self.width, self.height) else {
+            let tile = mercator_tile_bounds(z, ix, iy);
+            return if self.bounds.overlaps(&tile) { self.render_tile_lon_lats(&mercator_lon_lats(z, ix, iy, size), tile, size, mode) } else { None };
+        };
         let h_isize = self.height as isize;
         let w_isize = self.width as isize;
         let r_min = rows.iter().copied().fold(f64::INFINITY, f64::min).floor() as isize;
@@ -1319,13 +1383,14 @@ impl ImagerySource for TiledGeoTiff {
     }
 
     fn render_tile_lon_lats(&self, lon_lats: &[(f64, f64)], tile_bounds: LonLatBounds, size: u32, mode: Resampling) -> Option<Vec<u8>> {
-        if !self.bounds().overlaps(&tile_bounds) {
+        if !self.bounds.overlaps(&tile_bounds) {
             return None;
         }
         let raw = self.transform.bounds(self.width, self.height);
         let wrap_x = match self.crs {
             GridCrs::Geographic => raw.is_global_lon(),
             GridCrs::WebMercator3857 => (raw.east - raw.west) >= (2.0 * WEB_MERCATOR_HALF_WORLD - 1e3),
+            GridCrs::Projected(_) => false,
         };
         let w_isize = self.width as isize;
         let h_isize = self.height as isize;
@@ -1368,6 +1433,10 @@ impl ImagerySource for TiledGeoTiff {
                     let (mx, my) = lon_lat_to_mercator_m(lon, lat);
                     self.transform.lon_lat_to_pixel(mx, my)
                 }
+                GridCrs::Projected(p) => match p.forward(lon, lat) {
+                    Some((x, y)) => self.transform.lon_lat_to_pixel(x, y),
+                    None => OUTSIDE,
+                },
             };
             coords.push((col, row));
             match mode {

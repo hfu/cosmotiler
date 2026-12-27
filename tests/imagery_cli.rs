@@ -108,10 +108,10 @@ fn projected_crs_it_cannot_place_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (a, out) = (dir.path().join("a.tif"), dir.path().join("a.pmtiles"));
     let run = |more: &[&str]| error(&[&[a.to_str().unwrap(), out.to_str().unwrap(), "--cache", dir.path().to_str().unwrap()], more].concat());
-    tif(&a, (8, 8), 10.0, (300_000.0, 4_000_000.0), &[(1024, 1), (1025, 1), (3072, 32654)]);
+    tif(&a, (8, 8), 10.0, (300_000.0, 4_000_000.0), &[(1024, 1), (1025, 1), (3072, 27700)]);
     for more in [&[][..], &["--spill-memory", "1M"][..]] {
         let e = run(more);
-        assert!(e.contains("EPSG:32654"), "{e}");
+        assert!(e.contains("EPSG:27700"), "{e}");
     }
     // Rotated.
     let mut enc = TiffEncoder::new(std::fs::File::create(&a).unwrap()).unwrap();
@@ -229,4 +229,26 @@ fn center_zoom_of_a_face_is_within_its_zooms() {
         faces += 1;
     }
     assert!(faces > 0);
+}
+
+/// A raster in UTM is drawn where it is, read whole or by chunks.
+#[test]
+fn utm_is_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, out) = (dir.path().join("a.tif"), dir.path().join("a.pmtiles"));
+    // 100 km square around 139.70 E, 35.68 N, in zone 54.
+    tif(&a, (100, 100), 1000.0, (332_000.0, 4_000_000.0), &[(1024, 1), (1025, 1), (3072, 32654), (3076, 9001)]);
+    let mut last = vec![];
+    for more in [&[][..], &["--spill-memory", "1M"][..]] {
+        let o = imagery(&[&[a.to_str().unwrap(), out.to_str().unwrap(), "--min-zoom", "8", "--max-zoom", "8", "--cache", dir.path().to_str().unwrap()], more].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let b = std::fs::read(&out).unwrap();
+        let degrees = |at: usize| f64::from(i32::from_le_bytes(b[at..at + 4].try_into().unwrap())) / 1e7;
+        let (w, s, e, n) = (degrees(102), degrees(106), degrees(110), degrees(114));
+        assert!((139.0..139.2).contains(&w) && (140.2..140.4).contains(&e) && (35.1..35.3).contains(&s) && (36.1..36.25).contains(&n), "{w} {s} {e} {n}");
+        // Zoom 8 tiles 226-227 across and 100-101 down.
+        assert_eq!(entries(&out).iter().map(|e| e.1).sum::<u64>(), 4);
+        last.push(b[127..].to_vec());
+    }
+    assert!(last[0] == last[1]);
 }

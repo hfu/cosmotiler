@@ -134,7 +134,8 @@ fn tile_may_overlap_in(proj: &dyn TileProjection, face: u8, z: u8, ix: u32, iy: 
         return true;
     }
     let lon_pad = 360.0 / (n * 4.0);
-    !(max_lon + lon_pad < b.west || min_lon - lon_pad > b.east)
+    // Bounds may go beyond 180 degrees, where a raster crosses that meridian.
+    [0.0, 360.0, -360.0].iter().any(|d| max_lon + lon_pad >= b.west + d && min_lon - lon_pad <= b.east + d)
 }
 
 /// Render a HEALPix Imagery bundle (PNG/JPEG/WebP) from `src` into `out_dir`.
